@@ -2,15 +2,31 @@
 
 Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
-**Son güncelleme:** 2026-10-15
+**Son güncelleme:** 2026-12-19
 
 ---
 
 ## Şu an
 
-**Görev:** Sunucu **2026-10-12**'de kapanıyor, yeni sunucu yok (kullanıcı 2026-10-05). Kayıtçılar
-PC'de, sunucuyla paralel (`göç/pc`), **2026-10-11 son çekim** (`SERVER.md` "Sunucu kapanışı — PC'ye
-geçiş"). Paper kapalı kalır. H1 dilimi 10-01 → 12-31, tek bakış 2027-01-01 (kod kilidi).
+**2026-12-19 — Edge taraması + Canlı 4H Sniper Tarayıcı (`feat/sniper-scanner`):**
+- **ICT Sniper V4.0 (15m Pine Script) karşılaştırması:** sıfır look-ahead ile BingX verisinde test edildi;
+  Eğitim 20 (`24,60 $`, −268 R), OOS 20 (`43,12 $`), Soğuk 20 (`20,40 $`) — komisyon/slippage brütü
+  siliyor, motora alınmadı.
+- **8 stratejilik ön kayıtlı kantitatif tarama → `S1` (4H Donchian40 + ATR genişleme + Chandelier Trail)
+  kazandı:** gap-fill + %100 taker + 2 bps slippage + gerçek funding ile Eğitim 20 `+85,7 R` (PF 1.28),
+  OOS 20 `+69,5 R` (PF 2.05), Soğuk 20 `+149,7 R` (PF 1.45); hem LONG hem SHORT kârlı; 3×/5× slippage
+  stresinde artı; 1m + 15 dk manuel gecikmede (`delay=15m`) PF 1.58 (+138,7 R); 3×3 parametre platosunda
+  27/27 hücre pozitif. Bağımsız `OWN_4H` (Forex modu) da her 3 kümede pozitif. Tamamlayıcı `S3`
+  (Funding Squeeze) bonus sniper olarak eklendi.
+- **Canlı Yarı-Otomatik Tarayıcı (`src/scanner/`, `scripts/scanner.py`):** BingX USDT perpetual swap'ları
+  (sentetik TradFi `NC*2USD` hariç, `--include-tradfi` ile açılabilir) 4H kapanışında tarar; `RankVOL`
+  sıralı S1/S3 sinyalleri, `<=%1.5` yaklaşan kırılım izleme listesi, Decimal/borsa-adımlı lot hesabı,
+  açık pozisyon Chandelier Trail SL takibi (`logs/scanner/positions.json`), interaktif TradingView
+  Lightweight Charts v5 panosu (`logs/scanner/live_board.html`) ve opsiyonel `.env` Telegram bildirimi.
+- **Testler:** `tests/test_scanner.py` (9 çevrimdışı test) + mevcut testler → **545 geçiyor**.
+
+**Görev (eski kayıtlar):** Sunucu **2026-10-12**'de kapandı; PC kayıtçıları `2026-10-05`'te durdu (H1
+kesintisiz akışı yok). Eski OTE/OB araştırması aşağıda arşiv olarak korunur.
 
 **2026-10-15 — piyasa süzgeçleri S1/S2/S3, #31 üstüne (ızgaradan önce):**
 - **Etiketler** `docs/inceleme/strateji/etiketler.json` (20 işlem, kullanıcının "girerdim"/
