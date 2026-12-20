@@ -29,8 +29,15 @@ from pathlib import Path
 import ccxt
 import pandas as pd
 
-from src.scanner.html_board import write_live_board
-from src.scanner.notify import format_telegram_message, send_telegram
+from src.scanner.html_board import write_live_board, write_paper_dashboard
+from src.scanner.notify import (
+    format_daily_scorecard,
+    format_paper_entry_card,
+    format_paper_exit_card,
+    format_telegram_message,
+    send_telegram,
+)
+from src.scanner.paper_bot import PaperLedger
 from src.scanner.s1_donchian import (
     REGIME_MODES,
     MarketMeta,
@@ -46,6 +53,9 @@ from src.scanner.s1_donchian import (
 SCANNER_DIR = Path("logs/scanner")
 POSITIONS_FILE = SCANNER_DIR / "positions.json"
 BOARD_FILE = SCANNER_DIR / "live_board.html"
+PAPER_BOARD_FILE = SCANNER_DIR / "paper_dashboard.html"
+PAPER_DB_FILE = SCANNER_DIR / "paper_bot.db"
+PAPER_JSONL_FILE = SCANNER_DIR / "paper_trades.jsonl"
 LAST_SCAN_FILE = SCANNER_DIR / "last_scan.json"
 OHLCV_LIMIT = 180  # 4H x 180 = 30 gün (Donchian40 + ATR14 + SMA50 + EMA50 için fazlasıyla yeterli)
 
@@ -81,9 +91,9 @@ def extract_meta(market: dict) -> MarketMeta:
 
 
 def is_tradfi_synthetic(symbol: str) -> bool:
-    """BingX sentetik hisse/emtia/endeks kontratlarını (NCSK*, NCCO*, NCFX*, NCIN*) ayıklar."""
+    """BingX sentetik hisse/emtia/endeks/forex kontratlarını (NC*2USD) ayıklar."""
     base = symbol.split("/", 1)[0].upper()
-    return base.startswith(("NCSK", "NCCO", "NCFX", "NCIN")) and base.endswith("2USD")
+    return base.startswith("NC") and base.endswith("2USD")
 
 
 def _retry_api(fn, *args, retries: int = 3, **kwargs):
@@ -212,15 +222,19 @@ def run_scan(
     min_quote_vol: float,
     notify_tg: bool,
     include_tradfi: bool = False,
+    paper_ledger: PaperLedger | None = None,
 ) -> dict:
     symbols = select_symbols(ex, top_n=top_n, min_quote_vol=min_quote_vol, include_tradfi=include_tradfi)
     positions = load_positions()
     pos_syms = {p.symbol for p in positions}
-    all_needed = list(dict.fromkeys(["BTC/USDT:USDT", *pos_syms, *symbols]))
+    paper_syms = {p.symbol for p in paper_ledger.get_open_positions()} if paper_ledger else set()
+    all_needed = list(dict.fromkeys(["BTC/USDT:USDT", *pos_syms, *paper_syms, *symbols]))
 
     print(f"[TARAMA] {len(symbols)} BingX USDT vadeli sembol taranıyor (rejim={cfg.regime_mode})...", flush=True)
 
     frames: dict[str, pd.DataFrame] = {}
+    metas: dict[str, MarketMeta] = {}
+    taker_fees: dict[str, Decimal] = {}
     errors: list[str] = []
 
     # 1) Önce BTC 4H verisini ve toplu anlık funding oranlarını çek
@@ -240,9 +254,12 @@ def run_scan(
         try:
             df = frames[sym] if sym in frames else fetch_closed_4h(ex, sym)
             frames[sym] = df
+            meta = extract_meta(ex.markets[sym])
+            metas[sym] = meta
+            if ex.markets[sym].get("taker") is not None:
+                taker_fees[sym] = Decimal(str(ex.markets[sym]["taker"]))
             if sym not in symbols:
                 continue
-            meta = extract_meta(ex.markets[sym])
             fund = fetch_recent_funding(ex, sym, batch_rate=batch_funding.get(sym))
             sigs, near = evaluate_symbol(sym, df, btc_4h, meta, cfg, funding_rates=fund)
             signals.extend(sigs)
@@ -312,11 +329,51 @@ def run_scan(
     if errors:
         print(f"\n[UYARI] {len(errors)} sembolde borsa hatası (ilk 3): {errors[:3]}")
 
-    # 5) Canlı HTML Pano & JSON kayıt
+    # 5) Canlı HTML Pano, Paper Bot döngüsü & JSON kayıt
     board = write_live_board(
         BOARD_FILE, cfg, len(symbols), btc_regime, btc_close, btc_ema,
         signals, watchlist, trail_updates, frames,
     )
+    paper_summary = None
+    if paper_ledger is not None:
+        sig_by_sym = {s.symbol: s for s in signals}
+        rep = paper_ledger.process_cycle(cfg, signals, frames, metas, batch_funding, taker_fees=taker_fees)
+        score = paper_ledger.scorecard(frames)
+        paper_board = write_paper_dashboard(
+            PAPER_BOARD_FILE, cfg, len(symbols), btc_regime, btc_close,
+            score, paper_ledger.get_equity_history(), rep.open_positions,
+            paper_ledger.get_closed_trades(limit=60), signals, watchlist, frames,
+        )
+        print("\n" + "=" * 96)
+        print(
+            f"[PAPER]  Kasa: ${score['start_equity']:.0f} -> MTM ${score['mtm_equity']:.2f} ({score['return_pct']:+.2f}%) | "
+            f"Açık: {score['open_count']} | Kapalı: {score['closed_count']} (WR %{score['win_rate_pct']}, PF {score['profit_factor']}) | "
+            f"Maks DD: %{score['max_dd_pct']}"
+        )
+        if rep.opened:
+            for p in rep.opened:
+                print(f"  + AÇILDI: {p.symbol} {p.side} @ {p.entry_price} | SL={p.initial_sl} | Lot={p.qty} (Risk ${p.risk_usd:.2f})")
+        if rep.closed:
+            for ct in rep.closed:
+                print(f"  × KAPANDI: {ct.symbol} {ct.side} -> {ct.reason} | {ct.net_r:+.2f}R ({ct.net_pnl:+.2f}$)")
+        if rep.trail_moved:
+            for sym, sd, osl, nsl, cr in rep.trail_moved:
+                print(f"  ~ TRAIL SL: {sym} {sd} ({cr:+.2f}R) | {osl} -> {nsl}")
+        print(f"[PAPER]  Günlük Kontrol Panosu: {paper_board.resolve()}", flush=True)
+        paper_summary = {"score": score, "opened": len(rep.opened), "closed": len(rep.closed), "board": str(paper_board)}
+
+        if notify_tg:
+            for p in rep.opened:
+                ok, info = send_telegram(format_paper_entry_card(p, sig_by_sym.get(p.symbol), btc_regime))
+                print(f"[BİLDİR] Paper Giriş ({p.symbol}): {info}", flush=True)
+            for ct in rep.closed:
+                ok, info = send_telegram(format_paper_exit_card(ct, score))
+                print(f"[BİLDİR] Paper Çıkış ({ct.symbol}): {info}", flush=True)
+            # 00:00 UTC döngüsünde günlük karne gönder
+            if datetime.now(timezone.utc).hour == 0:
+                ok, info = send_telegram(format_daily_scorecard(score, btc_regime, btc_close, rep.open_positions))
+                print(f"[BİLDİR] Günlük Karne: {info}", flush=True)
+
     summary = {
         "ts": datetime.now(timezone.utc).isoformat(),
         "scanned": len(symbols),
@@ -325,6 +382,7 @@ def run_scan(
         "signals": [s.to_dict() for s in signals],
         "watchlist": [w.to_dict() for w in watchlist],
         "trail_updates": [asdict(u) for u in trail_updates],
+        "paper": paper_summary,
         "errors_count": len(errors),
         "board": str(board),
     }
@@ -332,8 +390,8 @@ def run_scan(
     LAST_SCAN_FILE.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"\n[PANO]   Canlı grafik panosu yazıldı: {board.resolve()}", flush=True)
 
-    # 6) Opsiyonel Telegram bildirimi
-    if notify_tg:
+    # 6) Opsiyonel Telegram bildirimi (yalnızca --paper kapalıyken özet tarama mesajı)
+    if notify_tg and paper_ledger is None:
         msg = format_telegram_message(btc_regime, btc_close, signals, watchlist, trail_updates)
         ok, info = send_telegram(msg)
         print(f"[BİLDİR] {info}", flush=True)
@@ -355,7 +413,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Janitor Canlı BingX 4H Sniper Tarayıcı")
     ap.add_argument("--once", action="store_true", help="Tek seferlik tarama yap ve çık")
     ap.add_argument("--watch", action="store_true", help="Her 4H UTC kapanışında sürekli tara")
-    ap.add_argument("--top", type=int, default=50, help="24s hacme göre en likit N sembol (varsayılan: 50)")
+    ap.add_argument("--top", type=int, default=80, help="24s hacme göre en likit N sembol (varsayılan: 80)")
     ap.add_argument("--all", action="store_true", help="Tüm aktif BingX USDT vadeli coinlerini tara")
     ap.add_argument("--min-vol", type=float, default=2_000_000.0, help="Minimum 24s USDT hacmi (varsayılan: 2M)")
     ap.add_argument("--equity", type=Decimal, default=Decimal("100"), help="Kasa büyüklüğü (USDT)")
@@ -365,6 +423,12 @@ def main() -> int:
     ap.add_argument("--near-pct", type=float, default=1.5, help="İzleme listesi yakınlık eşiği (%)")
     ap.add_argument("--include-tradfi", action="store_true", help="BingX sentetik hisse/emtia (NC*2USD) kontratlarını da dahil et")
     ap.add_argument("--no-telegram", action="store_true", help="Telegram bildirimini devre dışı bırak")
+
+    # Otomatik Paper Bot komutları
+    ap.add_argument("--paper", action="store_true", help="Otomatik sanal kasa (Paper Bot) modunu etkinleştir")
+    ap.add_argument("--max-pos", type=int, default=6, help="Paper modunda eşzamanlı maks açık pozisyon (varsayılan: 6)")
+    ap.add_argument("--paper-status", action="store_true", help="Otomatik Paper Bot güncel karnesini yazdır (ağa çıkmaz)")
+    ap.add_argument("--paper-reset", action="store_true", help="Paper Bot veritabanını sıfırla (yeni kasa ile başla)")
 
     # Pozisyon takip komutları
     ap.add_argument("--add-pos", nargs=4, metavar=("SYMBOL", "SIDE", "ENTRY", "INIT_SL"),
@@ -406,6 +470,34 @@ def main() -> int:
             print(f"{p.symbol:18s} {p.side:5s} | Giriş={p.entry} | İlkSL={p.initial_sl} | GüncelSL={p.current_sl} | Açılış={p.opened_ts[:16]}")
         return 0
 
+    if args.paper_reset:
+        for p in (PAPER_DB_FILE, PAPER_JSONL_FILE):
+            if p.exists():
+                p.unlink()
+        PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
+        print(f"Paper Bot sıfırlandı — yeni başlangıç kasası: ${args.equity}")
+        return 0
+
+    if args.paper_status:
+        if not PAPER_DB_FILE.exists():
+            print("Henüz başlatılmış Paper Bot yok. Örnek: python -m scripts.scanner --once --paper --equity 100")
+            return 0
+        led = PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE)
+        sc = led.scorecard()
+        opens = led.get_open_positions()
+        closed = led.get_closed_trades(limit=10)
+        print(f"=== JANITOR PAPER BOT KARNE ===")
+        print(f"Kasa: ${sc['start_equity']} -> Nakit ${sc['cash_equity']:.2f} | Maks DD: %{sc['max_dd_pct']} | Net R: {sc['total_net_r']:+.2f}R")
+        print(f"Kapalı: {sc['closed_count']} ({sc['win_count']}W/{sc['loss_count']}L · WR %{sc['win_rate_pct']} · PF {sc['profit_factor']}) | Ücret+Fund: -${sc['total_fees']+sc['total_funding']:.2f}")
+        print(f"Açık Pozisyonlar ({len(opens)}):")
+        for p in opens:
+            print(f"  {p.symbol:18s} {p.side:5s} | Giriş={p.entry_price} | İlkSL={p.initial_sl} | TrailSL={p.current_sl} | Lot={p.qty}")
+        if closed:
+            print("Son Kapananlar:")
+            for t in closed[:5]:
+                print(f"  {t.symbol:18s} {t.side:5s} | {t.net_r:+.2f}R ({t.net_pnl:+.2f}$) | {t.reason}")
+        return 0
+
     if not args.once and not args.watch:
         ap.print_help()
         return 0
@@ -418,14 +510,26 @@ def main() -> int:
         near_pct=args.near_pct,
     )
     top_n = None if args.all else args.top
+    paper_ledger = (
+        PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
+        if args.paper else None
+    )
     ex = build_exchange()
 
     if args.once:
-        run_scan(ex, cfg, top_n=top_n, min_quote_vol=args.min_vol, notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi)
+        run_scan(
+            ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
+            notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
+            paper_ledger=paper_ledger,
+        )
         return 0
 
     while True:
-        run_scan(ex, cfg, top_n=top_n, min_quote_vol=args.min_vol, notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi)
+        run_scan(
+            ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
+            notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
+            paper_ledger=paper_ledger,
+        )
         wait_s = seconds_until_next_4h_close(buffer_sec=15)
         nxt_ts = (datetime.now(timezone.utc) + timedelta(seconds=wait_s)).strftime("%Y-%m-%d %H:%M:%S UTC")
         print(f"\n[BEKLE]  Sonraki 4H kapanış taraması: {nxt_ts} ({wait_s/60:.1f} dk sonra)...", flush=True)
