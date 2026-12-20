@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -24,6 +25,80 @@ def load_dotenv(path: Path = Path(".env")) -> None:
             os.environ[k] = v
 
 
+def tradingview_url(symbol: str, interval: str = "240") -> str:
+    """BingX USDT perpetual için doğrudan TradingView 4H grafik linki üretir."""
+    base = symbol.split("/", 1)[0].upper()
+    tv_sym = urllib.parse.quote(f"BINGX:{base}USDT.P", safe="")
+    return f"https://www.tradingview.com/chart/?symbol={tv_sym}&interval={interval}"
+
+
+def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str) -> str:
+    """RC Hawk tarzı temiz, madde madde okunabilir Paper Giriş kartı."""
+    icon = "🟢" if pos.side == "LONG" else "🔴"
+    base = pos.symbol.split("/", 1)[0].upper()
+    setup_lbl = "Donchian40 Kırılım + ATR Genişleme" if pos.kind == "S1_BREAKOUT" else "Funding Squeeze + 4H Momentum"
+    stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0
+    fund_line = f"\n• Funding: `{card.funding_rate:+.4f}%`" if (card and card.funding_rate is not None) else ""
+    reg_line = card.regime_label if card else f"BTC 4H EMA50: {btc_regime}"
+    tv = tradingview_url(pos.symbol)
+
+    return (
+        f"{icon} *JANITOR PAPER | {pos.side}*\n"
+        f"*{base}USDT* · BingX Futures · 4H\n"
+        f"Setup: *{setup_lbl}*\n\n"
+        f"📍 Entry: `{pos.entry_price}`\n"
+        f"🛑 İlk Stop: `{pos.initial_sl}` (`-%{stop_pct:.2f}`)\n"
+        f"🛡️ Çıkış: Chandelier Trail (`3.0×ATR`)\n"
+        f"💼 Sanal Poz: `{pos.qty}` (~`${pos.notional:.1f}` | Risk `${pos.risk_usd:.2f}`)\n\n"
+        f"*Neye göre?*\n"
+        f"• Kırılım seviyesi: `{pos.breakout_level}` üstü/altı kapanış\n"
+        f"• Rejim: {reg_line}\n"
+        f"• Hacim gücü (RankVOL): `{pos.vol_ratio:.2f}×` (20-bar ort.){fund_line}\n"
+        f"• İlk stop: `2.5×ATR` yapısal mesafe\n\n"
+        f"Mum kapanışı: `{pos.entry_ts[:16].replace('T', ' ')} UTC`\n"
+        f"[TradingView Grafiği]({tv})\n"
+        f"_Paper simülasyon · gerçek para değil._"
+    )
+
+
+def format_paper_exit_card(trade, score: dict) -> str:
+    """Kapanan sanal işlem için anlık karne bildirimi."""
+    icon = "✅" if trade.net_pnl > 0 else "🛑"
+    base = trade.symbol.split("/", 1)[0].upper()
+    tv = tradingview_url(trade.symbol)
+    return (
+        f"{icon} *JANITOR PAPER KAPANDI | {base}USDT {trade.side}*\n"
+        f"Sonuç: *{trade.reason}* · `{trade.net_r:+.2f} R` (`{trade.net_pnl:+.2f}$`)\n"
+        f"Giriş `{trade.entry_price}` → Çıkış `{trade.exit_price}`\n"
+        f"Maliyet: Komisyon `-${trade.fees:.2f}` | Funding `{-trade.funding:+.2f}$`\n\n"
+        f"💰 Güncel Kasa: *${score['cash_equity']:.2f}* (MTM `${score['mtm_equity']:.2f}` | `{score['return_pct']:+.1f}%`)\n"
+        f"📈 Karne: `{score['closed_count']}` işlem | WR `%{score['win_rate_pct']}` | PF `{score['profit_factor']}`\n"
+        f"[TradingView Grafiği]({tv})"
+    )
+
+
+def format_daily_scorecard(score: dict, btc_regime: str, btc_close: float, open_positions: list) -> str:
+    """Günlük tek bakışta kontrol özeti."""
+    lines = [
+        "📊 *JANITOR PAPER — GÜNLÜK KARNE*",
+        f"BTC Rejim: `{btc_regime}` (`${btc_close:,.1f}`)",
+        "",
+        f"💰 Kasa: `${score['start_equity']:.0f}` → *${score['mtm_equity']:.2f}* (`{score['return_pct']:+.2f}%`)",
+        f"• Nakit: `${score['cash_equity']:.2f}` | Açık MTM: `{score['unrealized_pnl']:+.2f}$`",
+        f"• Maks DD: `%{score['max_dd_pct']}` | Toplam Net R: `{score['total_net_r']:+.2f} R`",
+        f"• Kapalı İşlem: `{score['closed_count']}` ({score['win_count']}W / {score['loss_count']}L · WR `%{score['win_rate_pct']}` · PF `{score['profit_factor']}`)",
+        f"• Komisyon+Funding: `-${score['total_fees'] + score['total_funding']:.2f}`",
+        "",
+        f"📂 *Açık Pozisyonlar ({len(open_positions)}):*",
+    ]
+    if not open_positions:
+        lines.append("• Şu an açık pozisyon yok.")
+    for p in open_positions[:8]:
+        base = p.symbol.split("/", 1)[0].upper()
+        lines.append(f"• `{base}` {p.side} | Giriş `{p.entry_price}` | Aktif SL `{p.current_sl}`")
+    return "\n".join(lines)
+
+
 def format_telegram_message(
     btc_regime: str,
     btc_close: float,
@@ -31,7 +106,7 @@ def format_telegram_message(
     watchlist: list[SignalCard],
     trail_updates: list[TrailUpdate],
 ) -> str:
-    lines = [f"🎯 *JANITOR SNIPER 4H TARAMA*", f"BTC Rejim: `{btc_regime}` ({btc_close:,.1f})", ""]
+    lines = ["🎯 *JANITOR SNIPER 4H TARAMA*", f"BTC Rejim: `{btc_regime}` ({btc_close:,.1f})", ""]
 
     if signals:
         lines.append(f"🔥 *AKTİF SİNYALLER ({len(signals)})* — Hacim Öncelikli (RankVOL):")
@@ -40,10 +115,12 @@ def format_telegram_message(
             tag = "S1 KIRILIM" if s.kind == "S1_BREAKOUT" else "S3 FUNDING"
             sym_short = s.symbol.replace("/USDT:USDT", "")
             fund_txt = f" | Fund: `{s.funding_rate:+.4f}%`" if s.funding_rate is not None else ""
+            tv = tradingview_url(s.symbol)
             lines.append(
                 f"{icon} *{sym_short} {s.side}* [{tag}]\n"
                 f"  Giriş: `{s.entry}` | İlk SL: `{s.initial_sl}` (`-%{s.stop_pct}`)\n"
-                f"  Lot: `{s.qty}` (~`${s.notional}`, Risk `${s.risk_usd}`) | Vol: `{s.vol_ratio}x`{fund_txt}"
+                f"  Lot: `{s.qty}` (~`${s.notional}`, Risk `${s.risk_usd}`) | Vol: `{s.vol_ratio}x`{fund_txt}\n"
+                f"  [TradingView]({tv})"
             )
         lines.append("")
     else:
@@ -58,7 +135,7 @@ def format_telegram_message(
         lines.append("")
 
     if watchlist:
-        lines.append(f"👀 *PUSUDA BEKLENENLER (≤%1.5 uzaklık, ilk 5):*")
+        lines.append("👀 *PUSUDA BEKLENENLER (≤%1.5 uzaklık, ilk 5):*")
         for w in watchlist[:5]:
             sym_short = w.symbol.replace("/USDT:USDT", "")
             lines.append(
@@ -77,7 +154,12 @@ def send_telegram(text: str, timeout: int = 10) -> tuple[bool, str]:
         return False, "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID tanımlı değil (atlandı)"
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = json.dumps({"chat_id": chat_id, "text": text, "parse_mode": "Markdown"}).encode("utf-8")
+    body = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "Markdown",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

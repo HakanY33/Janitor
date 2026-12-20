@@ -1,0 +1,502 @@
+"""Otomatik Canlı Paper Trading Motoru (S1 4H Donchian + Chandelier Trail).
+
+Gerçek BingX vadeli mum verisi + gerçek borsa hassasiyetleri (`tick`/`step`/`min_cost`) +
+gerçek taker komisyonu (%0.05) + 2 bps slippage + funding kesintisi ile sanal kasa yönetir.
+Durum SQLite'ta kalıcı tutulur; her karar/işlem append-only JSONL'ye yazılır.
+
+Not: BingX VST demo defteri gerçek piyasadan saptığı için (STATUS.md: VST != gerçek piyasa),
+canlı gerçek piyasa verisi üzerinde dürüst maliyetli lokal simülasyon çok daha gerçektir ve
+borsa API anahtarı gerektirmez (CLAUDE.md #10).
+"""
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pandas as pd
+
+from src.scanner.s1_donchian import (
+    MarketMeta,
+    ScannerConfig,
+    SignalCard,
+    calc_atr,
+    round_tick,
+    size_position,
+)
+
+DEFAULT_TAKER_FEE = Decimal("0.0005")  # BingX standart taker %0.05 (borsadan da alınabilir)
+DEFAULT_SLIP_BPS = Decimal("2")        # 2 bps aleyhte kayma
+
+
+@dataclass
+class PaperPos:
+    pos_id: int
+    symbol: str
+    side: str               # "LONG" | "SHORT"
+    kind: str               # "S1_BREAKOUT" | "S3_FUNDING_SQUEEZE"
+    entry_ts: str           # ISO UTC (kapanmış 4H mum kapanışı)
+    entry_price: float      # Slippage dahil fiili giriş
+    initial_sl: float
+    current_sl: float
+    peak: float
+    qty: float
+    notional: float
+    risk_usd: float
+    entry_fee: float
+    funding_paid: float
+    last_bar_ts: str        # En son işlenen 4H bar kapanışı
+    breakout_level: float
+    vol_ratio: float
+    why_tr: str
+
+
+@dataclass
+class ClosedPaperTrade:
+    trade_id: int
+    symbol: str
+    side: str
+    kind: str
+    entry_ts: str
+    exit_ts: str
+    entry_price: float
+    exit_price: float
+    initial_sl: float
+    final_sl: float
+    qty: float
+    notional: float
+    risk_usd: float
+    gross_pnl: float
+    fees: float
+    funding: float
+    net_pnl: float
+    net_r: float
+    reason: str             # "TRAIL_WIN" | "STOP_LOSS"
+    why_tr: str
+
+
+@dataclass
+class PaperCycleReport:
+    ts: str
+    opened: list[PaperPos]
+    closed: list[ClosedPaperTrade]
+    trail_moved: list[tuple[str, str, float, float, float]]  # (symbol, side, old_sl, new_sl, cur_r)
+    open_positions: list[PaperPos]
+    equity: float
+    mtm_equity: float
+    unrealized_pnl: float
+
+
+class PaperLedger:
+    """SQLite tabanlı kalıcı sanal portföy + append-only JSONL günlük."""
+
+    def __init__(
+        self,
+        db_path: Path,
+        jsonl_path: Path,
+        start_equity: float = 100.0,
+        max_concurrent: int = 6,
+        taker_fee: Decimal = DEFAULT_TAKER_FEE,
+        slip_bps: Decimal = DEFAULT_SLIP_BPS,
+    ):
+        self.db_path = Path(db_path)
+        self.jsonl_path = Path(jsonl_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+        self.max_concurrent = max_concurrent
+        self.taker_fee = taker_fee
+        self.slip_bps = slip_bps
+        self._init_db(start_equity)
+
+    def _conn(self) -> sqlite3.Connection:
+        con = sqlite3.connect(self.db_path)
+        con.row_factory = sqlite3.Row
+        return con
+
+    def _init_db(self, start_equity: float) -> None:
+        with self._conn() as con:
+            con.executescript("""
+                CREATE TABLE IF NOT EXISTS account (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    start_equity REAL NOT NULL,
+                    cash_equity REAL NOT NULL,
+                    peak_mtm REAL NOT NULL,
+                    max_dd_pct REAL NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS open_positions (
+                    pos_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT UNIQUE NOT NULL,
+                    side TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    entry_ts TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    initial_sl REAL NOT NULL,
+                    current_sl REAL NOT NULL,
+                    peak REAL NOT NULL,
+                    qty REAL NOT NULL,
+                    notional REAL NOT NULL,
+                    risk_usd REAL NOT NULL,
+                    entry_fee REAL NOT NULL,
+                    funding_paid REAL NOT NULL,
+                    last_bar_ts TEXT NOT NULL,
+                    breakout_level REAL NOT NULL,
+                    vol_ratio REAL NOT NULL,
+                    why_tr TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS closed_trades (
+                    trade_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    entry_ts TEXT NOT NULL,
+                    exit_ts TEXT NOT NULL,
+                    entry_price REAL NOT NULL,
+                    exit_price REAL NOT NULL,
+                    initial_sl REAL NOT NULL,
+                    final_sl REAL NOT NULL,
+                    qty REAL NOT NULL,
+                    notional REAL NOT NULL,
+                    risk_usd REAL NOT NULL,
+                    gross_pnl REAL NOT NULL,
+                    fees REAL NOT NULL,
+                    funding REAL NOT NULL,
+                    net_pnl REAL NOT NULL,
+                    net_r REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    why_tr TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS equity_history (
+                    ts TEXT PRIMARY KEY,
+                    cash_equity REAL NOT NULL,
+                    mtm_equity REAL NOT NULL,
+                    open_count INTEGER NOT NULL
+                );
+            """)
+            row = con.execute("SELECT id FROM account WHERE id = 1").fetchone()
+            if row is None:
+                now = datetime.now(timezone.utc).isoformat()
+                con.execute(
+                    "INSERT INTO account (id, start_equity, cash_equity, peak_mtm, max_dd_pct, created_at) "
+                    "VALUES (1, ?, ?, ?, 0.0, ?)",
+                    (start_equity, start_equity, start_equity, now),
+                )
+                con.execute(
+                    "INSERT OR REPLACE INTO equity_history (ts, cash_equity, mtm_equity, open_count) VALUES (?, ?, ?, 0)",
+                    (now, start_equity, start_equity),
+                )
+
+    def _log_event(self, event_type: str, payload: dict) -> None:
+        rec = {"ts": datetime.now(timezone.utc).isoformat(), "event": event_type, **payload}
+        with open(self.jsonl_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def get_account(self) -> dict:
+        with self._conn() as con:
+            row = con.execute("SELECT * FROM account WHERE id = 1").fetchone()
+            return dict(row)
+
+    def get_open_positions(self) -> list[PaperPos]:
+        with self._conn() as con:
+            rows = con.execute("SELECT * FROM open_positions ORDER BY pos_id ASC").fetchall()
+            return [PaperPos(**dict(r)) for r in rows]
+
+    def get_closed_trades(self, limit: int = 200) -> list[ClosedPaperTrade]:
+        with self._conn() as con:
+            rows = con.execute("SELECT * FROM closed_trades ORDER BY trade_id DESC LIMIT ?", (limit,)).fetchall()
+            return [ClosedPaperTrade(**dict(r)) for r in rows]
+
+    def get_equity_history(self) -> list[dict]:
+        with self._conn() as con:
+            rows = con.execute("SELECT * FROM equity_history ORDER BY ts ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def _apply_slip(self, price: float, side: str, opening: bool) -> float:
+        adverse_up = (side == "LONG") == opening
+        shift = price * float(self.slip_bps) / 10000.0
+        return price + shift if adverse_up else price - shift
+
+    def process_cycle(
+        self,
+        cfg: ScannerConfig,
+        signals: list[SignalCard],
+        frames: dict[str, pd.DataFrame],
+        metas: dict[str, MarketMeta],
+        funding_map: dict[str, float],
+        taker_fees: dict[str, Decimal] | None = None,
+    ) -> PaperCycleReport:
+        """Tek bir 4H tarama döngüsünde:
+        1) Açık pozisyonları yeni kapanan 4H mumlarına göre günceller (SL / Chandelier Trail / Funding).
+        2) Boş slot varsa yeni S1/S3 sinyallerine RankVOL sırasıyla otomatik sanal giriş yapar.
+        3) MTM equity, maks drawdown ve geçmiş eğrisini kaydeder.
+        """
+        now_iso = datetime.now(timezone.utc).isoformat()
+        opened: list[PaperPos] = []
+        closed: list[ClosedPaperTrade] = []
+        trail_moved: list[tuple[str, str, float, float, float]] = []
+
+        acc = self.get_account()
+        cash_eq = float(acc["cash_equity"])
+        open_list = self.get_open_positions()
+
+        # ── 1) AÇIK POZİSYONLARI GÜNCELLE / KAPAT ───────────────────────────
+        with self._conn() as con:
+            for pos in open_list:
+                df = frames.get(pos.symbol)
+                if df is None or df.empty:
+                    continue
+                meta = metas.get(pos.symbol)
+                tick = meta.tick if meta is not None else Decimal("0")
+                taker = float((taker_fees or {}).get(pos.symbol, self.taker_fee))
+
+                o = df["open"].to_numpy(dtype=float)
+                h = df["high"].to_numpy(dtype=float)
+                l = df["low"].to_numpy(dtype=float)
+                c = df["close"].to_numpy(dtype=float)
+                ts = df["ts"]
+                a = calc_atr(h, l, c, cfg.atr_len)
+
+                last_seen = pd.Timestamp(pos.last_bar_ts)
+                if last_seen.tzinfo is None:
+                    last_seen = last_seen.tz_localize("UTC")
+
+                cur_sl = pos.current_sl
+                old_sl = pos.current_sl
+                peak = pos.peak
+                funding_paid = pos.funding_paid
+                stopped = False
+                exit_px_raw = cur_sl
+                exit_ts_str = pos.last_bar_ts
+                new_last_bar = pos.last_bar_ts
+
+                for i in range(len(c)):
+                    bar_close = pd.Timestamp(ts.iloc[i]) + pd.Timedelta("4h")
+                    if bar_close <= last_seen or math.isnan(a[i]):
+                        continue
+                    new_last_bar = bar_close.isoformat()
+
+                    # Her 8 saatte bir funding kesintisi (00:00, 08:00, 16:00 UTC)
+                    if bar_close.hour in (0, 8, 16) and bar_close.minute == 0:
+                        fr = funding_map.get(pos.symbol, 0.0)
+                        sign = 1.0 if pos.side == "LONG" else -1.0
+                        funding_paid += pos.notional * fr * sign
+
+                    # Gap-fill gerçekçiliği: açılış stopun ötesindeyse açılıştan dol
+                    if pos.side == "LONG":
+                        if o[i] <= cur_sl:
+                            stopped, exit_px_raw, exit_ts_str = True, float(o[i]), new_last_bar
+                            break
+                        if l[i] <= cur_sl:
+                            stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
+                            break
+                        peak = max(peak, float(h[i]))
+                        cur_sl = max(cur_sl, peak - cfg.trail_mult * float(a[i]))
+                    else:
+                        if o[i] >= cur_sl:
+                            stopped, exit_px_raw, exit_ts_str = True, float(o[i]), new_last_bar
+                            break
+                        if h[i] >= cur_sl:
+                            stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
+                            break
+                        peak = min(peak, float(l[i]))
+                        cur_sl = min(cur_sl, peak + cfg.trail_mult * float(a[i]))
+
+                if stopped:
+                    exit_fill = self._apply_slip(exit_px_raw, pos.side, opening=False)
+                    d_sign = 1.0 if pos.side == "LONG" else -1.0
+                    gross = pos.qty * d_sign * (exit_fill - pos.entry_price)
+                    exit_fee = pos.qty * exit_fill * taker
+                    total_fees = pos.entry_fee + exit_fee
+                    # Giriş komisyonu açılışta nakitten düşülmemişti, kapanışta toplam net nakde işlenir
+                    net_pnl = gross - total_fees - funding_paid
+                    net_r = (net_pnl / pos.risk_usd) if pos.risk_usd > 0 else 0.0
+                    reason = "TRAIL_WIN" if gross > 0 else "STOP_LOSS"
+
+                    cash_eq += net_pnl
+                    cur = con.execute(
+                        "INSERT INTO closed_trades (symbol, side, kind, entry_ts, exit_ts, entry_price, exit_price, "
+                        "initial_sl, final_sl, qty, notional, risk_usd, gross_pnl, fees, funding, net_pnl, net_r, reason, why_tr) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            pos.symbol, pos.side, pos.kind, pos.entry_ts, exit_ts_str,
+                            pos.entry_price, round(exit_fill, 8), pos.initial_sl, cur_sl,
+                            pos.qty, pos.notional, pos.risk_usd,
+                            round(gross, 4), round(total_fees, 4), round(funding_paid, 4),
+                            round(net_pnl, 4), round(net_r, 3), reason, pos.why_tr,
+                        ),
+                    )
+                    con.execute("DELETE FROM open_positions WHERE pos_id = ?", (pos.pos_id,))
+                    ct = ClosedPaperTrade(
+                        trade_id=int(cur.lastrowid), symbol=pos.symbol, side=pos.side, kind=pos.kind,
+                        entry_ts=pos.entry_ts, exit_ts=exit_ts_str, entry_price=pos.entry_price,
+                        exit_price=round(exit_fill, 8), initial_sl=pos.initial_sl, final_sl=cur_sl,
+                        qty=pos.qty, notional=pos.notional, risk_usd=pos.risk_usd,
+                        gross_pnl=round(gross, 4), fees=round(total_fees, 4), funding=round(funding_paid, 4),
+                        net_pnl=round(net_pnl, 4), net_r=round(net_r, 3), reason=reason, why_tr=pos.why_tr,
+                    )
+                    closed.append(ct)
+                    self._log_event("PAPER_EXIT", asdict(ct))
+                else:
+                    new_sl = float(round_tick(Decimal(str(cur_sl)), tick)) if tick > 0 else cur_sl
+                    moved = (new_sl > old_sl) if pos.side == "LONG" else (new_sl < old_sl)
+                    if not moved:
+                        new_sl = old_sl
+                    con.execute(
+                        "UPDATE open_positions SET current_sl = ?, peak = ?, funding_paid = ?, last_bar_ts = ? "
+                        "WHERE pos_id = ?",
+                        (new_sl, peak, funding_paid, new_last_bar, pos.pos_id),
+                    )
+                    if moved:
+                        last_c = float(c[-1])
+                        d_s = 1.0 if pos.side == "LONG" else -1.0
+                        rd = abs(pos.entry_price - pos.initial_sl)
+                        cur_r = (d_s * (last_c - pos.entry_price) / rd) if rd > 0 else 0.0
+                        trail_moved.append((pos.symbol, pos.side, old_sl, new_sl, round(cur_r, 2)))
+                        self._log_event("TRAIL_MOVE", {
+                            "symbol": pos.symbol, "side": pos.side, "old_sl": old_sl, "new_sl": new_sl, "cur_r": round(cur_r, 2),
+                        })
+
+            # ── 2) YENİ SİNYALLERE OTOMATİK SANAL GİRİŞ (RankVOL sırasıyla) ──
+            cur_open = [PaperPos(**dict(r)) for r in con.execute("SELECT * FROM open_positions").fetchall()]
+            open_syms = {p.symbol for p in cur_open}
+            # Aynı bar kapanışında zaten kapanmış veya daha önce girilmiş sembolleri kontrol et
+            dyn_cfg = ScannerConfig(
+                don_len=cfg.don_len, atr_len=cfg.atr_len, vol_sma_len=cfg.vol_sma_len,
+                init_mult=cfg.init_mult, trail_mult=cfg.trail_mult,
+                regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,
+                equity=Decimal(str(max(cash_eq, 0.01))), risk_pct=cfg.risk_pct,
+                max_lev=cfg.max_lev, near_pct=cfg.near_pct,
+            )
+
+            for sig in signals:
+                if sig.kind not in ("S1_BREAKOUT", "S3_FUNDING_SQUEEZE"):
+                    continue
+                if len(cur_open) >= self.max_concurrent:
+                    self._log_event("PAPER_SKIP_CAP", {"symbol": sig.symbol, "side": sig.side, "cap": self.max_concurrent})
+                    break
+                if sig.symbol in open_syms:
+                    continue
+                meta = metas.get(sig.symbol)
+                if meta is None:
+                    continue
+                entry_fill = self._apply_slip(sig.entry, sig.side, opening=True)
+                qty_d, not_d, risk_d, _, ok = size_position(entry_fill, sig.initial_sl, meta, dyn_cfg)
+                if not ok:
+                    self._log_event("PAPER_SKIP_MIN", {"symbol": sig.symbol, "side": sig.side, "notional": float(not_d)})
+                    continue
+                taker = float((taker_fees or {}).get(sig.symbol, self.taker_fee))
+                entry_fee = float(not_d) * taker
+                df = frames.get(sig.symbol)
+                init_peak = float(df["high"].iloc[-1]) if (df is not None and not df.empty and sig.side == "LONG") else (
+                    float(df["low"].iloc[-1]) if (df is not None and not df.empty) else entry_fill
+                )
+                cur = con.execute(
+                    "INSERT INTO open_positions (symbol, side, kind, entry_ts, entry_price, initial_sl, current_sl, "
+                    "peak, qty, notional, risk_usd, entry_fee, funding_paid, last_bar_ts, breakout_level, vol_ratio, why_tr) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?)",
+                    (
+                        sig.symbol, sig.side, sig.kind, sig.bar_close_ts,
+                        round(entry_fill, 8), sig.initial_sl, sig.initial_sl,
+                        init_peak, float(qty_d), round(float(not_d), 4), round(float(risk_d), 4),
+                        round(entry_fee, 4), sig.bar_close_ts, sig.breakout_level, sig.vol_ratio, sig.why_tr,
+                    ),
+                )
+                new_pos = PaperPos(
+                    pos_id=int(cur.lastrowid), symbol=sig.symbol, side=sig.side, kind=sig.kind,
+                    entry_ts=sig.bar_close_ts, entry_price=round(entry_fill, 8),
+                    initial_sl=sig.initial_sl, current_sl=sig.initial_sl, peak=init_peak,
+                    qty=float(qty_d), notional=round(float(not_d), 4), risk_usd=round(float(risk_d), 4),
+                    entry_fee=round(entry_fee, 4), funding_paid=0.0, last_bar_ts=sig.bar_close_ts,
+                    breakout_level=sig.breakout_level, vol_ratio=sig.vol_ratio, why_tr=sig.why_tr,
+                )
+                cur_open.append(new_pos)
+                open_syms.add(sig.symbol)
+                opened.append(new_pos)
+                self._log_event("PAPER_ENTRY", asdict(new_pos))
+
+            # ── 3) MTM EQUITY & DRAWDOWN GÜNCELLE ───────────────────────────
+            unreal = 0.0
+            for p in cur_open:
+                df = frames.get(p.symbol)
+                if df is None or df.empty:
+                    continue
+                last_px = float(df["close"].iloc[-1])
+                d_s = 1.0 if p.side == "LONG" else -1.0
+                unreal += p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
+
+            mtm_eq = cash_eq + unreal
+            peak_mtm = max(float(acc["peak_mtm"]), mtm_eq)
+            dd_pct = ((peak_mtm - mtm_eq) / peak_mtm * 100.0) if peak_mtm > 0 else 0.0
+            max_dd = max(float(acc["max_dd_pct"]), dd_pct)
+
+            con.execute(
+                "UPDATE account SET cash_equity = ?, peak_mtm = ?, max_dd_pct = ? WHERE id = 1",
+                (round(cash_eq, 4), round(peak_mtm, 4), round(max_dd, 3)),
+            )
+            con.execute(
+                "INSERT OR REPLACE INTO equity_history (ts, cash_equity, mtm_equity, open_count) VALUES (?, ?, ?, ?)",
+                (now_iso, round(cash_eq, 4), round(mtm_eq, 4), len(cur_open)),
+            )
+
+        return PaperCycleReport(
+            ts=now_iso,
+            opened=opened,
+            closed=closed,
+            trail_moved=trail_moved,
+            open_positions=self.get_open_positions(),
+            equity=round(cash_eq, 2),
+            mtm_equity=round(mtm_eq, 2),
+            unrealized_pnl=round(unreal, 2),
+        )
+
+    def scorecard(self, frames: dict[str, pd.DataFrame] | None = None) -> dict:
+        """Günlük kontrol için eksiksiz performans karnesi."""
+        acc = self.get_account()
+        open_pos = self.get_open_positions()
+        closed = self.get_closed_trades(limit=5000)
+
+        unreal = 0.0
+        for p in open_pos:
+            if frames and p.symbol in frames and not frames[p.symbol].empty:
+                last_px = float(frames[p.symbol]["close"].iloc[-1])
+                d_s = 1.0 if p.side == "LONG" else -1.0
+                unreal += p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
+
+        n = len(closed)
+        wins = [t for t in closed if t.net_pnl > 0]
+        losses = [t for t in closed if t.net_pnl <= 0]
+        wr = (len(wins) / n * 100.0) if n else 0.0
+        win_sum = sum(t.net_pnl for t in wins)
+        loss_sum = -sum(t.net_pnl for t in losses)
+        pf = (win_sum / loss_sum) if loss_sum > 0 else (float("inf") if win_sum > 0 else 0.0)
+        tot_r = sum(t.net_r for t in closed)
+        tot_fees = sum(t.fees for t in closed)
+        tot_fund = sum(t.funding for t in closed)
+
+        cash_eq = float(acc["cash_equity"])
+        start_eq = float(acc["start_equity"])
+        mtm_eq = cash_eq + unreal
+        ret_pct = ((mtm_eq / start_eq) - 1.0) * 100.0 if start_eq > 0 else 0.0
+
+        return {
+            "start_equity": round(start_eq, 2),
+            "cash_equity": round(cash_eq, 2),
+            "mtm_equity": round(mtm_eq, 2),
+            "unrealized_pnl": round(unreal, 2),
+            "return_pct": round(ret_pct, 2),
+            "max_dd_pct": round(float(acc["max_dd_pct"]), 2),
+            "open_count": len(open_pos),
+            "closed_count": n,
+            "win_count": len(wins),
+            "loss_count": len(losses),
+            "win_rate_pct": round(wr, 1),
+            "profit_factor": round(pf, 2) if not math.isinf(pf) else 99.0,
+            "total_net_r": round(tot_r, 2),
+            "total_fees": round(tot_fees, 2),
+            "total_funding": round(tot_fund, 2),
+            "created_at": acc["created_at"],
+        }

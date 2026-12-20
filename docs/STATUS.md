@@ -2,13 +2,24 @@
 
 Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
-**Son güncelleme:** 2026-12-19
+**Son güncelleme:** 2026-12-21
 
 ---
 
 ## Şu an
 
-**2026-12-19 — Edge taraması + Canlı 4H Sniper Tarayıcı (`feat/sniper-scanner`):**
+**2026-12-21 — Otomatik Paper Bot Motoru (`feat/auto-paper-bot`):**
+- **Otomatik Sanal Kasa (`src/scanner/paper_bot.py`):** `PaperLedger` SQLite (`logs/scanner/paper_bot.db`)
+  + append-only JSONL (`logs/scanner/paper_trades.jsonl`). Canlı BingX USDT vadeli taramasında bulduğu
+  S1/S3 sinyallerine RankVOL sırasıyla otomatik sanal giriş yapar (`--paper --top 80 --equity 100 --risk 1.5 --max-pos 6`),
+  gerçek taker komisyonu (%0.05) + 2 bps slippage + 8s funding + gap-fill stop + Chandelier Trail SL yönetir.
+- **RC Hawk tarzı Telegram & Günlük Pano (`src/scanner/notify.py`, `src/scanner/html_board.py`):**
+  Giriş/çıkış/günlük karne kartları (madde madde "Neye göre?" + tıklanabilir TradingView 4H linki) ve
+  Lightweight Charts v5 tabanlı günlük kontrol panosu (`logs/scanner/paper_dashboard.html`).
+- **Komutlar:** `--once --paper` · `--watch --paper` · `--paper-status` · `--paper-reset`.
+- **Testler:** `tests/test_paper_bot.py` (3 kapsamlı yaşam döngüsü testi) + mevcutlar → **548 geçiyor**.
+
+**2026-12-19 — Edge taraması + Canlı 4H Sniper Tarayıcı (`feat/sniper-scanner`, PR #64):**
 - **ICT Sniper V4.0 (15m Pine Script) karşılaştırması:** sıfır look-ahead ile BingX verisinde test edildi;
   Eğitim 20 (`24,60 $`, −268 R), OOS 20 (`43,12 $`), Soğuk 20 (`20,40 $`) — komisyon/slippage brütü
   siliyor, motora alınmadı.
