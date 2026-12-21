@@ -8,6 +8,13 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-21 — Yerel Windows 7/24 Arka Plan Arena + Uyku Koruması + Cloudflare Telefon Tüneli (`feat/local-always-on-tunnel`):**
+- **Windows Uyku Koruması & Oto-Tünel (`src/scanner/runtime_utils.py`, `scripts/arena.py`):**
+  `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` ile ekran kapanırken sistem uykusunu engeller; `--tunnel` bayrağı `cloudflared` Quick Tunnel (`https://*.trycloudflare.com`) açıp token korumalı canlı HTTPS pano linkini otomatik Telegram'a yollar; `ensure_env_token()` `.env` içinde kalıcı `ARENA_WEB_TOKEN` saklar.
+- **Arka Plan Watchdog & Masaüstü Kontrol (`deploy/run_local_arena.ps1`, `deploy/LOCAL_WINDOWS_KILAVUZ.md`):**
+  Tekil örnek kilidi, 5 MB log rotasyonu, 15 sn'de otomatik yeniden başlatma ve oturum açılışında başlayan Windows Görev Zamanlayıcı görevi (`JanitorArena24x7`).
+- **Testler:** `tests/test_arena.py` (+1) → **562 geçiyor**.
+
 **2026-12-21 — Canlı Arena (`Janitor` vs `RC Hawk V4.0`), Cross FullX, SL Senkronu & GCP Bulut Kiti (`feat/arena-fullx-cloud`):**
 - **BingX VST SL Hatası Düzeltildi + Cross FullX (`src/scanner/vst_adapter.py`):** BingX CCXT'nin `STOP_MARKET` emrini `type="market"` + `info.type="STOP_MARKET"` döndürmesi nedeniyle oluşan çift SL sorunu giderildi; her döngüde `sync_stop_loss` açık VST pozisyonlarında tam olarak 1 doğru SL emrini doğrular. `--full-lev` seçeneği Cross marjin + coinin BingX API'deki `maxLongLeverage`/`maxShortLeverage` değerini dinamik kullanır (risk `\$` sabit kalır).
 - **Canlı RC Hawk V4.0 Motoru & Birleşik Arena (`src/scanner/hawk_v4.py`, `arena_board.py`, `web_server.py`, `scripts/arena.py`):**

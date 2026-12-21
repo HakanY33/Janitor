@@ -139,3 +139,22 @@ def test_arena_dashboard_and_token_protected_web_server(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_runtime_utils_tunnel_parser_and_env_token(tmp_path: Path, monkeypatch):
+    from src.scanner.runtime_utils import ensure_env_token, parse_tunnel_url
+
+    sample_log = "2026-12-21 INF |  https://fast-tiger-1234.trycloudflare.com  |"
+    assert parse_tunnel_url(sample_log) == "https://fast-tiger-1234.trycloudflare.com"
+    assert parse_tunnel_url("no url here") is None
+
+    monkeypatch.delenv("ARENA_WEB_TOKEN", raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text("BINGX_SANDBOX_ONLY=true\n", encoding="utf-8")
+    tok1 = ensure_env_token(env_path=env_file)
+    assert len(tok1) >= 12
+    assert f"ARENA_WEB_TOKEN={tok1}" in env_file.read_text(encoding="utf-8")
+    # İkinci çağrıda aynı kalıcı token dönmeli
+    monkeypatch.delenv("ARENA_WEB_TOKEN", raising=False)
+    tok2 = ensure_env_token(env_path=env_file)
+    assert tok2 == tok1
