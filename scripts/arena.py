@@ -12,9 +12,9 @@ Tek süreçte:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
-import secrets
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -41,6 +41,12 @@ from src.scanner.arena_board import write_arena_dashboard
 from src.scanner.hawk_v4 import HawkConfig, HawkLedger, HawkSignal, evaluate_hawk_symbol
 from src.scanner.notify import load_dotenv, send_telegram
 from src.scanner.paper_bot import PaperLedger
+from src.scanner.runtime_utils import (
+    CloudflareTunnel,
+    disable_windows_keep_awake,
+    enable_windows_keep_awake,
+    ensure_env_token,
+)
 from src.scanner.s1_donchian import MarketMeta, ScannerConfig, compute_btc_regime
 from src.scanner.vst_adapter import BingxVstDemoAdapter
 from src.scanner.web_server import start_arena_web_server
@@ -49,6 +55,7 @@ HAWK_DB_FILE = SCANNER_DIR / "hawk_paper.db"
 HAWK_JSONL_FILE = SCANNER_DIR / "hawk_trades.jsonl"
 ARENA_BOARD_FILE = SCANNER_DIR / "arena_dashboard.html"
 ARENA_SUMMARY_FILE = SCANNER_DIR / "arena_summary.json"
+TUNNEL_URL_FILE = SCANNER_DIR / "tunnel_url.txt"
 
 
 def seconds_until_next_15m(buffer_sec: int = 18) -> float:
@@ -197,6 +204,8 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="Tek tam Arena döngüsü (Janitor 1H + Hawk 15m) çalıştır ve çık")
     ap.add_argument("--watch", action="store_true", help="24/7 sürekli çalıştır (15dk Hawk + 1H Janitor)")
     ap.add_argument("--serve", action="store_true", help="Canlı Web Arena Panosu HTTP sunucusunu başlat")
+    ap.add_argument("--tunnel", action="store_true", help="Cloudflare Quick Tunnel açıp telefondan erişim HTTPS linkini Telegram'a gönder")
+    ap.add_argument("--no-keep-awake", action="store_true", help="Windows uyanık tutma (uyku engelleyici) kilidini kapat")
     ap.add_argument("--host", default="0.0.0.0", help="Web sunucusu dinleme adresi (varsayılan: 0.0.0.0)")
     ap.add_argument("--port", type=int, default=8080, help="Web sunucusu portu (varsayılan: 8080)")
     ap.add_argument("--vst-demo", action="store_true", help="Janitor işlemlerini BingX VST Sandbox Demo hesabına aynala")
@@ -224,13 +233,33 @@ def main() -> int:
         ap.print_help()
         return 0
 
-    web_token = os.environ.get("ARENA_WEB_TOKEN", "").strip()
-    if args.serve and not web_token:
-        web_token = secrets.token_urlsafe(12)
-        print(f"[WEB]    ARENA_WEB_TOKEN .env'de yoktu; bu oturum için geçici token: {web_token}", flush=True)
+    if not args.no_keep_awake and enable_windows_keep_awake():
+        atexit.register(disable_windows_keep_awake)
+        print("[GÜÇ]    Windows uyku engelleyici aktif (ekran kapanabilir, sistem uyanık kalır).", flush=True)
+
+    web_token = ensure_env_token() if args.serve else os.environ.get("ARENA_WEB_TOKEN", "").strip()
     if args.serve:
         start_arena_web_server(SCANNER_DIR, host=args.host, port=args.port, token=web_token)
-        print(f"[WEB]    Canlı Arena Panosu yayında -> http://{args.host}:{args.port}/?token={web_token}", flush=True)
+        print(f"[WEB]    Canlı Arena Panosu yayında -> http://127.0.0.1:{args.port}/?token={web_token}", flush=True)
+
+    tunnel: CloudflareTunnel | None = None
+    if args.tunnel and args.serve:
+        def _notify_tunnel(pub_url: str) -> None:
+            full_link = f"{pub_url}/?token={web_token}"
+            print(f"[TÜNEL]  Telefon / Uzak Erişim Linki: {full_link}", flush=True)
+            if not args.no_telegram:
+                send_telegram(
+                    f"🌐 *JANITOR vs RC HAWK — CANLI PANO HAZIR*\n"
+                    f"Telefon veya tarayıcıdan 7/24 izlemek için tıkla:\n"
+                    f"[Canlı Arena Panosunu Aç]({full_link})\n\n"
+                    f"_Not: Bilgisayar açık kaldıkça bu link çalışır; yeniden başlarsa yeni link otomatik buraya düşer._"
+                )
+
+        tunnel = CloudflareTunnel(port=args.port, url_file=TUNNEL_URL_FILE, on_url=_notify_tunnel)
+        atexit.register(tunnel.stop)
+        got = tunnel.start(wait_sec=20.0)
+        if not got:
+            print("[TÜNEL]  Uyarı: cloudflared bulunamadı veya 20 sn içinde link alınamadı (yerel ağ erişimi aktif).", flush=True)
 
     jan_cfg = ScannerConfig(
         timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="BTC_4H",
