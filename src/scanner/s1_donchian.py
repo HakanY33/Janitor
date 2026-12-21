@@ -346,13 +346,13 @@ def evaluate_symbol(
     if avg_fund is not None and not math.isnan(e20[-1]):
         if avg_fund <= -0.00015 and last_c > hi6 and last_c > float(e20[-1]):
             why = (
-                f"Negatif Funding Squeeze (son 3 dönem ort. {avg_fund*100:.4f}%) + 4H 6-bar zirve & EMA20 üstü kapanış. "
+                f"Negatif Funding Squeeze (son 3 dönem ort. {avg_fund*100:.4f}%) + {tf_lbl} 6-bar zirve & EMA20 üstü kapanış. "
                 f"Short sıkışması + pozitif funding geliri. Hedefler: 1.5R (kısmi/BE) ve 3.5R."
             )
             signals.append(make_card("LONG", "S3_FUNDING_SQUEEZE", hi6, 0.0, why))
         elif avg_fund >= 0.00025 and last_c < lo6 and last_c < float(e20[-1]):
             why = (
-                f"Aşırı Pozitif Funding Fade (son 3 dönem ort. +{avg_fund*100:.4f}%) + 4H 6-bar dip & EMA20 altı kapanış. "
+                f"Aşırı Pozitif Funding Fade (son 3 dönem ort. +{avg_fund*100:.4f}%) + {tf_lbl} 6-bar dip & EMA20 altı kapanış. "
                 f"Kalabalık long çözülmesi + pozitif funding geliri. Hedefler: 1.5R (kısmi/BE) ve 3.5R."
             )
             signals.append(make_card("SHORT", "S3_FUNDING_SQUEEZE", lo6, 0.0, why))
@@ -363,14 +363,14 @@ def evaluate_symbol(
         dist_lo = (last_c - don_lo) / last_c * 100.0
         if allow_long and 0.0 < dist_hi <= cfg.near_pct:
             why = (
-                f"4H {cfg.don_len}-bar zirvesine ({don_hi:.6g}) yalnızca %{dist_hi:.2f} uzaklıkta · {reg_lbl}. "
-                f"Sonraki 4H kapanışı bu seviyenin üstünde gelirse LONG tetiklenir."
+                f"{tf_lbl} {cfg.don_len}-bar zirvesine ({don_hi:.6g}) yalnızca %{dist_hi:.2f} uzaklıkta · {reg_lbl}. "
+                f"Sonraki {tf_lbl} kapanışı bu seviyenin üstünde gelirse LONG tetiklenir."
             )
             watchlist = make_card("LONG", "NEAR_BREAKOUT", don_hi, dist_hi, why)
         elif allow_short and 0.0 < dist_lo <= cfg.near_pct:
             why = (
-                f"4H {cfg.don_len}-bar dibine ({don_lo:.6g}) yalnızca %{dist_lo:.2f} uzaklıkta · {reg_lbl}. "
-                f"Sonraki 4H kapanışı bu seviyenin altında gelirse SHORT tetiklenir."
+                f"{tf_lbl} {cfg.don_len}-bar dibine ({don_lo:.6g}) yalnızca %{dist_lo:.2f} uzaklıkta · {reg_lbl}. "
+                f"Sonraki {tf_lbl} kapanışı bu seviyenin altında gelirse SHORT tetiklenir."
             )
             watchlist = make_card("SHORT", "NEAR_BREAKOUT", don_lo, dist_lo, why)
 

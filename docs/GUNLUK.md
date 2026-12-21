@@ -6,15 +6,15 @@
 
 ---
 
-## Mevcut Çalışan Taban (Checkpoint: `feat/fast-1h-scanner` · H-HIZ-2)
+## Mevcut Çalışan Taban (Checkpoint: `feat/arena-fullx-cloud`)
 
 | Bileşen | Durum | Not |
 |---|---|---|
-| **Hızlı Strateji (`1H`)** | `S1-1H` (**1H Donchian60 + ATR genişleme + 4H BTC EMA50 + Chandelier 3.5×ATR**) + `S3` | 3 kümede net pozitif (`OOS PF 1.58`, `Soğuk +469.8 R`), **3× slippage'da OOS PF 1.49**; ~4–6 sinyal/gün (20 coin) |
-| **Klasik Strateji (`4H`)** | `S1-4H` (4H Donchian40 + ATR genişleme + Chandelier 3.0×ATR) + `S3` | Korundu (`--tf 4h`), masaüstünde ayrı yedek kısayol |
-| **Canlı yürütme** | `--watch --paper --vst-demo --tf 1h --all --min-vol 500000` (~140 likit kripto, 10 VST, `%5` risk, maks `5×`, maks 4 poz.) | Yalnızca `open-api-vst.bingx.com` üçlü kilitli; gerçek para kapalı |
-| **Bildirim & Pano** | Telegram `@Janitorthetrader_bot` + Masaüstü `Janitor Paper Pano` | RC Hawk tarzı kart + TradingView 1H/4H linki + Lightweight Charts v5 |
-| **Testler** | **556/556 geçiyor** | 1H + nedensel 4H resample + saatlik zamanlayıcı dahil, sıfır regresyon |
+| **Canlı Arena (`Janitor` vs `RC Hawk`)** | `scripts/arena.py` — Tek süreçte **1H Janitor (~140 coin + BingX VST Demo)** ve **15m RC Hawk V4.0 (50 coin, izole Paper)** | Aynı BingX canlı verisi ve komisyonlarıyla kafa kafaya veri toplama |
+| **Kaldıraç & SL Koruması** | `--full-lev` (**Cross + coinin BingX maks kaldıracı**, sabit `$0.50` risk) + `sync_stop_loss` | BingX CCXT `info.type="STOP_MARKET"` çift-SL hatası giderildi; her döngüde tek doğru SL doğrulanır |
+| **Canlı Web Pano & Veri Dışa Aktarma** | `src/scanner/web_server.py` (`--serve --port 8080`, `ARENA_WEB_TOKEN` korumalı) + `arena_dashboard.html` | Çift kasa eğrisi, canlı VST SL rozeti, `/export/janitor.jsonl` & `/export/hawk.jsonl` |
+| **Bulut Dağıtım (GCP)** | `deploy/setup_gcp_vm.sh` + `deploy/CLOUD_KILAVUZ.md` | Google AI Pro `\$10/ay` kredisiyle `europe-west1` `e2-micro` (`~\$6,50/ay`) 7/24 `systemd` |
+| **Testler** | **561/561 geçiyor** | Cross FullX, BingX SL tekilleştirme, Hawk TP1+BE/TP2 ve Web sunucu testleri dahil |
 
 ---
 
@@ -56,3 +56,7 @@
 
 - **2026-12-21 (1):** İlk canlı 10 VST Demo + Telegram (`@Janitorthetrader_bot`) kurulumu tamamlandı ve kullanıcı PC'de `--watch` ile başlattı. Başlangıç bakiyesi `10.00 VST`, 0 açık pozisyon.
 - **2026-12-21 (2 — `H-HIZ-2`):** 7 hızlı strateji 40 coin × 3 küme + 3× slippage ile test edildi. `1H Donchian60 + 4H BTC EMA50 + 3.5×ATR Trail` kazandı (`OOS PF 1.58`, `6 bps PF 1.49`, `Soğuk +469.8 R`); `30m` ve `1H Squeeze` reddedildi. Tarayıcı `--tf 1h` ve `--all --min-vol 500000` (~140 coin) ile güncellendi; masaüstü başlatıcı yükseltildi.
+- **2026-12-21 (3 — Canlı Hata Yakalama + Arena + Cross FullX + GCP Kiti):**
+  - **Yakalanan canlı hata:** BingX CCXT `fetch_open_orders` içinde `STOP_MARKET` emrini `type="market"`, `info.type="STOP_MARKET"` olarak döndürdüğü için `QNT` Trail SL güncellemesinde eski stop iptal edilmeden 2. stop açılmıştı. `vst_adapter.py` `_is_stop_order_for_pos` + her döngüde çalışan `sync_stop_loss` ile tamamen giderildi.
+  - **İlk canlı gözlem (20:20):** 3 ters-trend `S3` LONG'u (`BIGTIME`, `OPENEDEN`, `MMT`) stop olurken (`-\$0.51`, `-\$0.33`, `-\$0.19`), BTC 4H BEAR yönündeki 3 `S1` SHORT'u (`QNT +\$0.57`, `ETC +\$0.17`, `ONDO +\$0.01`) aynı anda kâra geçti ve `QNT` Trail SL maliyeti kilitledi (`120.40 → 120.14`).
+  - **Temizlik & Mimari:** ~1,25 GB eski Ekim 2026 OTE log/inceleme çöpü temizlendi; Cross + FullX (`--full-lev`), izole `RC Hawk V4.0` canlı 15m motoru (`src/scanner/hawk_v4.py`), birleşik Arena web panosu (`arena_board.py` + `web_server.py`) ve Google Cloud 7/24 kurulum kiti (`deploy/`) eklendi.

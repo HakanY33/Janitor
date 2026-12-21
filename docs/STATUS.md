@@ -8,6 +8,13 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-21 — Canlı Arena (`Janitor` vs `RC Hawk V4.0`), Cross FullX, SL Senkronu & GCP Bulut Kiti (`feat/arena-fullx-cloud`):**
+- **BingX VST SL Hatası Düzeltildi + Cross FullX (`src/scanner/vst_adapter.py`):** BingX CCXT'nin `STOP_MARKET` emrini `type="market"` + `info.type="STOP_MARKET"` döndürmesi nedeniyle oluşan çift SL sorunu giderildi; her döngüde `sync_stop_loss` açık VST pozisyonlarında tam olarak 1 doğru SL emrini doğrular. `--full-lev` seçeneği Cross marjin + coinin BingX API'deki `maxLongLeverage`/`maxShortLeverage` değerini dinamik kullanır (risk `\$` sabit kalır).
+- **Canlı RC Hawk V4.0 Motoru & Birleşik Arena (`src/scanner/hawk_v4.py`, `arena_board.py`, `web_server.py`, `scripts/arena.py`):**
+  15m RC Hawk V4.0 (kendi izole `hawk_paper.db` defterinde) ile 1H Janitor (`paper_bot.db` + BingX VST Demo) aynı anda canlı BingX verisinde yarışır; token korumalı (`ARENA_WEB_TOKEN`) yerleşik web sunucu (`:8080`) çift kasa grafiği, VST SL rozetleri ve tek tıkla `.jsonl` veri dışa aktarması sunar.
+- **Google Cloud 7/24 Kurulum Kiti (`deploy/setup_gcp_vm.sh`, `deploy/CLOUD_KILAVUZ.md`):** Google AI Pro aylık `\$10` GCP kredisiyle `europe-west1` `e2-micro` (`systemd` + 2 GB swap) tek komut kurulum ve bağımsız kontrol kılavuzu eklendi. Eski ~1,25 GB Ekim 2026 OTE log/göç yığını temizlendi.
+- **Testler:** `tests/test_vst_adapter.py` (+2) ve `tests/test_arena.py` (+3) → **561 geçiyor**.
+
 **2026-12-21 — Hızlı 1H Tarayıcı + 4H Trend Onayı + Tüm Likit Coinler (`feat/fast-1h-scanner`):**
 - **H-HIZ-2 Benchmark (40 BingX coin × Eğitim / OOS / Soğuk 20 + 3× slippage):** `1H Donchian60 + ATR genişleme + 4H BTC EMA50 + Chandelier 3.5×ATR` kazandı — Eğitim `+306,3 R` (PF 1.28, `100 $ → 511,7 $`), OOS `+137,3 R` (PF **1.58**), Soğuk 20 `+469,8 R` (PF 1.36, LONG `+287 R` / SHORT `+183 R`); **6 bps (3× slippage)** stresinde bile OOS `+120,6 R` (PF 1.49) ve Soğuk `+399,8 R` (PF 1.30). `30m Donchian` (6 bps OOS PF 0.98) ve `1H Squeeze` (OOS PF 0.56) elendi; **1H bilimsel hız sınırı** doğrulandı.
 - **Çoklu Zaman Dilimi Desteği (`src/scanner/s1_donchian.py`, `paper_bot.py`, `notify.py`, `scripts/scanner.py`):**

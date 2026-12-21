@@ -35,6 +35,7 @@ class VstOrderResult:
     entry_price: float
     sl_price: float
     client_order_id: str
+    leverage_used: int = 0
 
 
 def assert_sandbox_only(ex: ccxt.Exchange) -> None:
@@ -114,12 +115,70 @@ class BingxVstDemoAdapter:
             return {"positionSide": pos_side}
         return {"reduceOnly": True} if closing else {}
 
+    @staticmethod
+    def _extract_stop_price(order: dict) -> float | None:
+        info = order.get("info") or {}
+        for val in (order.get("stopPrice"), order.get("triggerPrice"), info.get("stopPrice")):
+            if val is not None and str(val).strip() != "":
+                try:
+                    return float(val)
+                except (TypeError, ValueError):
+                    pass
+        return None
+
+    def _is_stop_order_for_pos(self, order: dict, exit_side: str, pos_side: str) -> bool:
+        """BingX CCXT bazen STOP_MARKET emrini `type='market'` olarak döndürür; `info.type`'a da bakar."""
+        info = order.get("info") or {}
+        raw_type = str(info.get("type") or order.get("type") or "").upper()
+        norm_type = str(order.get("type") or "").upper()
+        is_stop = ("STOP" in raw_type) or ("STOP" in norm_type)
+        oside = str(order.get("side") or "").lower()
+        if not is_stop or oside != exit_side:
+            return False
+        if self.hedged:
+            order_ps = str(info.get("positionSide") or "").upper()
+            if order_ps and order_ps != pos_side.upper():
+                return False
+        return True
+
+    def fetch_max_leverage(self, symbol: str, pos_side: str, fallback: int = 5) -> int:
+        """BingX API'den sembolün izin verdiği en yüksek kaldıracı (FullX) dinamik okur (CLAUDE.md #5)."""
+        assert_sandbox_only(self.ex)
+        try:
+            lev_info = self.ex.fetch_leverage(symbol)
+            info = (lev_info.get("info") or {}) if isinstance(lev_info, dict) else {}
+            key = "maxLongLeverage" if pos_side.upper() == "LONG" else "maxShortLeverage"
+            val = info.get(key) or info.get("maxLongLeverage") or info.get("maxShortLeverage")
+            if val is not None:
+                parsed = int(float(val))
+                if parsed >= 1:
+                    return parsed
+        except (ccxt.BaseError, AttributeError, TypeError, ValueError):
+            pass
+        return max(int(fallback), 1)
+
+    def _ensure_cross_and_leverage(self, symbol: str, pos_side: str, leverage: int, full_leverage: bool) -> int:
+        """Çapraz (CROSS) marjin ve hedef kaldıracı (veya FullX) ayarlar."""
+        try:
+            if hasattr(self.ex, "set_margin_mode"):
+                self.ex.set_margin_mode("CROSS", symbol)
+        except ccxt.BaseError:
+            pass  # Zaten CROSS olabilir
+        eff_lev = self.fetch_max_leverage(symbol, pos_side, fallback=leverage) if full_leverage else max(int(leverage), 1)
+        try:
+            lev_params = {"side": pos_side.upper()} if self.hedged else {}
+            self.ex.set_leverage(eff_lev, symbol, params=lev_params)
+        except ccxt.BaseError:
+            pass
+        return eff_lev
+
     def open_position_with_sl(
         self,
         card: SignalCard,
         meta: MarketMeta,
         cfg: ScannerConfig,
         leverage: int = 5,
+        full_leverage: bool = False,
     ) -> VstOrderResult | None:
         """Sinyal kartı için VST demo piyasa girişi + STOP_MARKET SL emri açar.
 
@@ -140,12 +199,8 @@ class BingxVstDemoAdapter:
         cid_entry = make_client_order_id(card.symbol, card.side, card.bar_close_ts, "e")
         cid_sl = make_client_order_id(card.symbol, card.side, card.bar_close_ts, "s")
 
-        # Kaldıraç ayarla (Hedge modda yön belirterek)
-        try:
-            lev_params = {"side": card.side} if self.hedged else {}
-            self.ex.set_leverage(leverage, card.symbol, params=lev_params)
-        except ccxt.BaseError:
-            pass  # Kaldıraç zaten ayarlı veya üst sınırda olabilir
+        # Cross marjin + kaldıraç (FullX istenirse coinin borsadaki maks kaldıracı)
+        eff_lev = self._ensure_cross_and_leverage(card.symbol, card.side, leverage, full_leverage)
 
         # 1) Giriş piyasa emri
         e_params = {**self._pos_side_params(card.side, closing=False), "clientOrderId": cid_entry}
@@ -177,6 +232,7 @@ class BingxVstDemoAdapter:
             entry_price=fill_px,
             sl_price=sl_f,
             client_order_id=cid_entry,
+            leverage_used=eff_lev,
         )
 
     def update_stop_loss(
@@ -187,17 +243,15 @@ class BingxVstDemoAdapter:
         new_sl: float,
         tick: Decimal,
     ) -> str:
-        """Mevcut açık SL emirlerini iptal edip yeni Chandelier Trail STOP_MARKET emri koyar."""
+        """Mevcut tüm açık SL emirlerini iptal edip yeni Chandelier Trail STOP_MARKET emri koyar."""
         assert_sandbox_only(self.ex)
         sl_f = float(round_tick(Decimal(str(new_sl)), tick))
         exit_side = "sell" if pos_side == "LONG" else "buy"
 
-        # Eski açık stop emirlerini iptal et
+        # Eski açık stop emirlerini (BingX info.type dahil) temizle
         open_orders = self.ex.fetch_open_orders(symbol)
         for o in open_orders:
-            otype = str(o.get("type") or "").upper()
-            oside = str(o.get("side") or "").lower()
-            if "STOP" in otype and oside == exit_side:
+            if self._is_stop_order_for_pos(o, exit_side, pos_side):
                 self.ex.cancel_order(o["id"], symbol)
 
         # Yeni Trail SL koy
@@ -208,3 +262,75 @@ class BingxVstDemoAdapter:
         }
         new_ord = self.ex.create_order(symbol, "STOP_MARKET", exit_side, qty, None, params=sl_params)
         return str(new_ord.get("id") or "")
+
+    def sync_stop_loss(
+        self,
+        symbol: str,
+        pos_side: str,
+        qty: float,
+        target_sl: float,
+        tick: Decimal,
+    ) -> tuple[bool, float]:
+        """Açık VST pozisyonda tam olarak 1 doğru SL emri olduğunu doğrular (çökme/çift SL koruması)."""
+        assert_sandbox_only(self.ex)
+        sl_f = float(round_tick(Decimal(str(target_sl)), tick))
+        tol = float(tick) * 1.5 if tick > 0 else max(abs(sl_f) * 1e-5, 1e-8)
+        exit_side = "sell" if pos_side == "LONG" else "buy"
+
+        open_orders = self.ex.fetch_open_orders(symbol)
+        matching_stops = [o for o in open_orders if self._is_stop_order_for_pos(o, exit_side, pos_side)]
+        if len(matching_stops) == 1:
+            cur_px = self._extract_stop_price(matching_stops[0])
+            if cur_px is not None and abs(cur_px - sl_f) <= tol:
+                return False, cur_px
+
+        for o in matching_stops:
+            self.ex.cancel_order(o["id"], symbol)
+
+        sl_params = {
+            **self._pos_side_params(pos_side, closing=True),
+            "stopPrice": sl_f,
+            "workingType": "MARK_PRICE",
+        }
+        self.ex.create_order(symbol, "STOP_MARKET", exit_side, qty, None, params=sl_params)
+        return True, sl_f
+
+    def fetch_live_snapshot(self) -> dict:
+        """Dashboard için güncel VST bakiye, açık pozisyon ve doğrulanmış SL özeti üretir."""
+        assert_sandbox_only(self.ex)
+        bal = float(self.fetch_vst_balance())
+        opens = self.fetch_open_positions()
+        positions_out: list[dict] = []
+        total_upnl = 0.0
+        for sym, p in opens.items():
+            side = str(p.get("side") or "").upper()
+            exit_side = "sell" if side == "LONG" else "buy"
+            upnl = float(p.get("unrealizedPnl") or 0.0)
+            total_upnl += upnl
+            sl_prices: list[float] = []
+            try:
+                for o in self.ex.fetch_open_orders(sym):
+                    if self._is_stop_order_for_pos(o, exit_side, side):
+                        px = self._extract_stop_price(o)
+                        if px is not None:
+                            sl_prices.append(px)
+            except ccxt.BaseError:
+                pass
+            positions_out.append({
+                "symbol": sym,
+                "side": side,
+                "contracts": float(p.get("contracts") or 0.0),
+                "entry_price": float(p.get("entryPrice") or 0.0),
+                "leverage": float(p.get("leverage") or 0.0),
+                "margin_mode": str(p.get("marginMode") or "cross"),
+                "notional": float(p.get("notional") or 0.0),
+                "unrealized_pnl": round(upnl, 4),
+                "sl_orders": sl_prices,
+            })
+        return {
+            "balance_vst": round(bal, 4),
+            "unrealized_pnl": round(total_upnl, 4),
+            "equity_vst": round(bal + total_upnl, 4),
+            "open_count": len(positions_out),
+            "positions": positions_out,
+        }
