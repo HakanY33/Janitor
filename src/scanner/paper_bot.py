@@ -273,8 +273,9 @@ class PaperLedger:
                 exit_ts_str = pos.last_bar_ts
                 new_last_bar = pos.last_bar_ts
 
+                tf_delta = pd.Timedelta(cfg.timeframe)
                 for i in range(len(c)):
-                    bar_close = pd.Timestamp(ts.iloc[i]) + pd.Timedelta("4h")
+                    bar_close = pd.Timestamp(ts.iloc[i]) + tf_delta
                     if bar_close <= last_seen or math.isnan(a[i]):
                         continue
                     new_last_bar = bar_close.isoformat()
@@ -365,6 +366,7 @@ class PaperLedger:
             open_syms = {p.symbol for p in cur_open}
             # Aynı bar kapanışında zaten kapanmış veya daha önce girilmiş sembolleri kontrol et
             dyn_cfg = ScannerConfig(
+                timeframe=cfg.timeframe,
                 don_len=cfg.don_len, atr_len=cfg.atr_len, vol_sma_len=cfg.vol_sma_len,
                 init_mult=cfg.init_mult, trail_mult=cfg.trail_mult,
                 regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,

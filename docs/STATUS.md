@@ -8,6 +8,13 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-21 — Hızlı 1H Tarayıcı + 4H Trend Onayı + Tüm Likit Coinler (`feat/fast-1h-scanner`):**
+- **H-HIZ-2 Benchmark (40 BingX coin × Eğitim / OOS / Soğuk 20 + 3× slippage):** `1H Donchian60 + ATR genişleme + 4H BTC EMA50 + Chandelier 3.5×ATR` kazandı — Eğitim `+306,3 R` (PF 1.28, `100 $ → 511,7 $`), OOS `+137,3 R` (PF **1.58**), Soğuk 20 `+469,8 R` (PF 1.36, LONG `+287 R` / SHORT `+183 R`); **6 bps (3× slippage)** stresinde bile OOS `+120,6 R` (PF 1.49) ve Soğuk `+399,8 R` (PF 1.30). `30m Donchian` (6 bps OOS PF 0.98) ve `1H Squeeze` (OOS PF 0.56) elendi; **1H bilimsel hız sınırı** doğrulandı.
+- **Çoklu Zaman Dilimi Desteği (`src/scanner/s1_donchian.py`, `paper_bot.py`, `notify.py`, `scripts/scanner.py`):**
+  `--tf {1h,4h}` (1H varsayılanı `don_len=60, trail_mult=3.5`; 4H korunarak `40, 3.0`), `BTC_4H` rejimi her zaman 4H'den okunur, `OWN_4H` modunda 1H verisi nedensel (look-ahead'siz) 4H'ye örneklenir; Telegram kartları `1H` için TradingView `interval=60` linki üretir.
+- **Evren & Masaüstü Başlatıcı:** `--all --min-vol 500000` ile BingX'teki ~140 aktif likit kripto perpetual taranır (`NC*2USD` hariç); `docs/GUNLUK.md` güncellendi.
+- **Testler:** `tests/test_scanner.py` (+2 yeni 1H / nedensel resample / zamanlayıcı testi) → **556 geçiyor**.
+
 **2026-12-21 — Üçlü Kilitli BingX VST Demo Adaptörü + Telegram Oto-Kurulum (`feat/vst-demo-execution`):**
 - **BingX VST Demo Adaptörü (`src/scanner/vst_adapter.py`):** Yalnızca `open-api-vst.bingx.com`
   sandbox ucuna üçlü kilitli (`BINGX_SANDBOX_ONLY=true` + `set_sandbox_mode(True)` + her çağrıda

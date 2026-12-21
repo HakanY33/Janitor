@@ -32,23 +32,25 @@ def tradingview_url(symbol: str, interval: str = "240") -> str:
     return f"https://www.tradingview.com/chart/?symbol={tv_sym}&interval={interval}"
 
 
-def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str) -> str:
+def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timeframe: str = "4h") -> str:
     """RC Hawk tarzı temiz, madde madde okunabilir Paper Giriş kartı."""
     icon = "🟢" if pos.side == "LONG" else "🔴"
     base = pos.symbol.split("/", 1)[0].upper()
-    setup_lbl = "Donchian40 Kırılım + ATR Genişleme" if pos.kind == "S1_BREAKOUT" else "Funding Squeeze + 4H Momentum"
+    tf_lbl = timeframe.upper()
+    tv_int = "60" if timeframe == "1h" else "240"
+    setup_lbl = "Donchian Kırılım + ATR Genişleme" if pos.kind == "S1_BREAKOUT" else "Funding Squeeze + Momentum"
     stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0
     fund_line = f"\n• Funding: `{card.funding_rate:+.4f}%`" if (card and card.funding_rate is not None) else ""
     reg_line = card.regime_label if card else f"BTC 4H EMA50: {btc_regime}"
-    tv = tradingview_url(pos.symbol)
+    tv = tradingview_url(pos.symbol, interval=tv_int)
 
     return (
         f"{icon} *JANITOR PAPER | {pos.side}*\n"
-        f"*{base}USDT* · BingX Futures · 4H\n"
+        f"*{base}USDT* · BingX Futures · {tf_lbl}\n"
         f"Setup: *{setup_lbl}*\n\n"
         f"📍 Entry: `{pos.entry_price}`\n"
         f"🛑 İlk Stop: `{pos.initial_sl}` (`-%{stop_pct:.2f}`)\n"
-        f"🛡️ Çıkış: Chandelier Trail (`3.0×ATR`)\n"
+        f"🛡️ Çıkış: Chandelier Trail\n"
         f"💼 Sanal Poz: `{pos.qty}` (~`${pos.notional:.1f}` | Risk `${pos.risk_usd:.2f}`)\n\n"
         f"*Neye göre?*\n"
         f"• Kırılım seviyesi: `{pos.breakout_level}` üstü/altı kapanış\n"
@@ -61,11 +63,12 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str) -> st
     )
 
 
-def format_paper_exit_card(trade, score: dict) -> str:
+def format_paper_exit_card(trade, score: dict, timeframe: str = "4h") -> str:
     """Kapanan sanal işlem için anlık karne bildirimi."""
     icon = "✅" if trade.net_pnl > 0 else "🛑"
     base = trade.symbol.split("/", 1)[0].upper()
-    tv = tradingview_url(trade.symbol)
+    tv_int = "60" if timeframe == "1h" else "240"
+    tv = tradingview_url(trade.symbol, interval=tv_int)
     return (
         f"{icon} *JANITOR PAPER KAPANDI | {base}USDT {trade.side}*\n"
         f"Sonuç: *{trade.reason}* · `{trade.net_r:+.2f} R` (`{trade.net_pnl:+.2f}$`)\n"
@@ -105,8 +108,11 @@ def format_telegram_message(
     signals: list[SignalCard],
     watchlist: list[SignalCard],
     trail_updates: list[TrailUpdate],
+    timeframe: str = "4h",
 ) -> str:
-    lines = ["🎯 *JANITOR SNIPER 4H TARAMA*", f"BTC Rejim: `{btc_regime}` ({btc_close:,.1f})", ""]
+    tf_lbl = timeframe.upper()
+    tv_int = "60" if timeframe == "1h" else "240"
+    lines = [f"🎯 *JANITOR SNIPER {tf_lbl} TARAMA*", f"BTC Rejim: `{btc_regime}` ({btc_close:,.1f})", ""]
 
     if signals:
         lines.append(f"🔥 *AKTİF SİNYALLER ({len(signals)})* — Hacim Öncelikli (RankVOL):")
@@ -115,7 +121,7 @@ def format_telegram_message(
             tag = "S1 KIRILIM" if s.kind == "S1_BREAKOUT" else "S3 FUNDING"
             sym_short = s.symbol.replace("/USDT:USDT", "")
             fund_txt = f" | Fund: `{s.funding_rate:+.4f}%`" if s.funding_rate is not None else ""
-            tv = tradingview_url(s.symbol)
+            tv = tradingview_url(s.symbol, interval=tv_int)
             lines.append(
                 f"{icon} *{sym_short} {s.side}* [{tag}]\n"
                 f"  Giriş: `{s.entry}` | İlk SL: `{s.initial_sl}` (`-%{s.stop_pct}`)\n"

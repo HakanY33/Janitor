@@ -30,6 +30,7 @@ class MarketMeta:
 
 @dataclass(frozen=True)
 class ScannerConfig:
+    timeframe: str = "4h"   # "4h" veya "1h" (4H rejim onayıyla)
     don_len: int = 40
     atr_len: int = 14
     vol_sma_len: int = 50
@@ -252,7 +253,9 @@ def evaluate_symbol(
 
     vol_ratio = float(v[-1] / last_v_sma) if (not math.isnan(last_v_sma) and last_v_sma > 0) else 1.0
     vol_exp = last_a >= last_a_sma
-    bar_close_ts = (pd.Timestamp(ts.iloc[-1]) + pd.Timedelta("4h")).isoformat()
+    tf_delta = pd.Timedelta(cfg.timeframe)
+    tf_lbl = cfg.timeframe.upper()
+    bar_close_ts = (pd.Timestamp(ts.iloc[-1]) + tf_delta).isoformat()
 
     # Rejim belirleme
     if cfg.regime_mode == "BTC_4H":
@@ -261,7 +264,20 @@ def evaluate_symbol(
         allow_short = reg_state == "BEAR"
         reg_lbl = f"BTC 4H EMA{cfg.regime_len}: {reg_state}"
     elif cfg.regime_mode == "OWN_4H":
-        own_state = "BULL" if last_c > float(e50[-1]) else "BEAR"
+        if cfg.timeframe == "4h":
+            own_state = "BULL" if last_c > float(e50[-1]) else "BEAR"
+        else:
+            # 1H veriden yalnızca tamamlanmış 4H mumlarını örnekle (look-ahead yok)
+            d4 = df_4h.set_index("ts").resample("4h", label="left", closed="left").agg({"close": "last"})
+            cnt = df_4h.set_index("ts")["close"].resample("4h", label="left", closed="left").count()
+            n_per_4h = max(int(pd.Timedelta("4h") // tf_delta), 1)
+            d4 = d4[cnt == n_per_4h].dropna()
+            if len(d4) >= cfg.regime_len + 1:
+                c4 = d4["close"].to_numpy(dtype=float)
+                e4 = ema(c4, cfg.regime_len)
+                own_state = "BULL" if (not math.isnan(e4[-1]) and c4[-1] > e4[-1]) else "BEAR"
+            else:
+                own_state = "BULL" if last_c > float(e50[-1]) else "BEAR"
         allow_long = own_state == "BULL"
         allow_short = own_state == "BEAR"
         reg_lbl = f"Bağımsız 4H EMA{cfg.regime_len}: {own_state}"
@@ -309,18 +325,18 @@ def evaluate_symbol(
     signals: list[SignalCard] = []
     watchlist: SignalCard | None = None
 
-    # 1) S1_BREAKOUT (4H Donchian40 + ATR genişleme + Rejim)
+    # 1) S1_BREAKOUT (Donchian + ATR genişleme + 4H Rejim)
     if vol_exp:
         if allow_long and last_c > don_hi:
             why = (
-                f"4H {cfg.don_len}-bar zirve kırılımı ({don_hi:.6g} üstü kapanış) · {reg_lbl} · "
+                f"{tf_lbl} {cfg.don_len}-bar zirve kırılımı ({don_hi:.6g} üstü kapanış) · {reg_lbl} · "
                 f"ATR genişlemesi aktif (hacim {vol_ratio:.2f}×). "
                 f"İlk SL −{cfg.init_mult}×ATR; fiyat yükseldikçe zirveden {cfg.trail_mult}×ATR Chandelier Trail izlenir."
             )
             signals.append(make_card("LONG", "S1_BREAKOUT", don_hi, 0.0, why))
         elif allow_short and last_c < don_lo:
             why = (
-                f"4H {cfg.don_len}-bar dip kırılımı ({don_lo:.6g} altı kapanış) · {reg_lbl} · "
+                f"{tf_lbl} {cfg.don_len}-bar dip kırılımı ({don_lo:.6g} altı kapanış) · {reg_lbl} · "
                 f"ATR genişlemesi aktif (hacim {vol_ratio:.2f}×). "
                 f"İlk SL +{cfg.init_mult}×ATR; fiyat düştükçe dipten {cfg.trail_mult}×ATR Chandelier Trail izlenir."
             )
@@ -376,8 +392,9 @@ def compute_trail_update(pos: OpenPosition, df_4h: pd.DataFrame, cfg: ScannerCon
     cur_sl = pos.current_sl
     peak = pos.peak
     stopped = False
+    tf_delta = pd.Timedelta(cfg.timeframe)
     for i in range(len(c)):
-        bar_close = pd.Timestamp(ts.iloc[i]) + pd.Timedelta("4h")
+        bar_close = pd.Timestamp(ts.iloc[i]) + tf_delta
         if bar_close <= opened_ts or math.isnan(a[i]):
             continue
         if pos.side == "LONG":
