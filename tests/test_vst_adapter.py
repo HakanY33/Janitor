@@ -114,3 +114,47 @@ def test_client_order_id_is_deterministic_and_short():
     c1 = make_client_order_id("SOL/USDT:USDT", "LONG", "2026-12-21T04:00:00+00:00", "e")
     c2 = make_client_order_id("SOL/USDT:USDT", "LONG", "2026-12-21T04:00:00+00:00", "e")
     assert c1 == c2 and len(c1) <= 32 and c1.isalnum()
+
+
+def test_full_leverage_reads_exchange_max_and_sets_cross(monkeypatch):
+    monkeypatch.setenv("BINGX_SANDBOX_ONLY", "true")
+    ex = _mock_vst_exchange(sandbox=True, hedged=True)
+    ex.fetch_leverage.return_value = {"info": {"maxLongLeverage": 75, "maxShortLeverage": 75}}
+    adapter = BingxVstDemoAdapter(ex=ex)
+
+    cfg = ScannerConfig(equity=Decimal("10"), risk_pct=Decimal("5"), max_lev=Decimal("5"))
+    res = adapter.open_position_with_sl(_sample_card(), META, cfg, leverage=5, full_leverage=True)
+    assert res is not None
+    assert res.leverage_used == 75
+    ex.set_margin_mode.assert_called_once_with("CROSS", "SOL/USDT:USDT")
+    ex.set_leverage.assert_called_once_with(75, "SOL/USDT:USDT", params={"side": "LONG"})
+
+
+def test_sync_stop_loss_deduplicates_bingx_normalized_market_stop_orders(monkeypatch):
+    monkeypatch.setenv("BINGX_SANDBOX_ONLY", "true")
+    ex = _mock_vst_exchange(sandbox=True, hedged=True)
+    # BingX CCXT STOP_MARKET emrini type='market' + info.type='STOP_MARKET' olarak döndürür
+    ex.fetch_open_orders.return_value = [
+        {"id": "dup-1", "type": "market", "side": "buy", "stopPrice": None, "info": {"type": "STOP_MARKET", "stopPrice": "123.77", "positionSide": "SHORT"}},
+        {"id": "dup-2", "type": "market", "side": "buy", "stopPrice": None, "info": {"type": "STOP_MARKET", "stopPrice": "122.14", "positionSide": "SHORT"}},
+    ]
+    ex.create_order.side_effect = [{"id": "clean-sl-1"}]
+    adapter = BingxVstDemoAdapter(ex=ex)
+
+    changed, sl_px = adapter.sync_stop_loss("QNT/USDT:USDT", "SHORT", 0.14, 120.14, Decimal("0.01"))
+    assert changed is True
+    assert sl_px == 120.14
+    assert ex.cancel_order.call_count == 2
+    ex.create_order.assert_called_once()
+
+    # Tek ve eşleşen SL varsa gereksiz iptal/yenileme yapmamalı
+    ex.cancel_order.reset_mock()
+    ex.create_order.reset_mock()
+    ex.fetch_open_orders.return_value = [
+        {"id": "clean-sl-1", "type": "market", "side": "buy", "stopPrice": None, "info": {"type": "STOP_MARKET", "stopPrice": "120.14", "positionSide": "SHORT"}},
+    ]
+    changed2, sl_px2 = adapter.sync_stop_loss("QNT/USDT:USDT", "SHORT", 0.14, 120.14, Decimal("0.01"))
+    assert changed2 is False
+    assert sl_px2 == 120.14
+    assert ex.cancel_order.call_count == 0
+    assert ex.create_order.call_count == 0

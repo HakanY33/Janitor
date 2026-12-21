@@ -58,6 +58,7 @@ PAPER_BOARD_FILE = SCANNER_DIR / "paper_dashboard.html"
 PAPER_DB_FILE = SCANNER_DIR / "paper_bot.db"
 PAPER_JSONL_FILE = SCANNER_DIR / "paper_trades.jsonl"
 LAST_SCAN_FILE = SCANNER_DIR / "last_scan.json"
+VST_STATUS_FILE = SCANNER_DIR / "vst_status.json"
 OHLCV_LIMIT = 220  # 1H veya 4H için Donchian60 + ATR14 + SMA50 + 4H resample'a fazlasıyla yeterli
 
 
@@ -230,6 +231,7 @@ def run_scan(
     include_tradfi: bool = False,
     paper_ledger: PaperLedger | None = None,
     vst_adapter: BingxVstDemoAdapter | None = None,
+    full_lev: bool = False,
 ) -> dict:
     symbols = select_symbols(ex, top_n=top_n, min_quote_vol=min_quote_vol, include_tradfi=include_tradfi)
     positions = load_positions()
@@ -391,22 +393,33 @@ def run_scan(
                     card = sig_by_sym.get(p.symbol)
                     meta = metas.get(p.symbol)
                     if card and meta:
-                        res_vst = vst_adapter.open_position_with_sl(card, meta, vst_cfg, leverage=int(cfg.max_lev))
+                        res_vst = vst_adapter.open_position_with_sl(
+                            card, meta, vst_cfg, leverage=int(cfg.max_lev), full_leverage=full_lev,
+                        )
                         if res_vst:
                             print(
-                                f"  [VST+] DEMO EMİR AÇILDI: {res_vst.symbol} {res_vst.side} "
+                                f"  [VST+] DEMO EMİR AÇILDI ({res_vst.leverage_used}× Cross): {res_vst.symbol} {res_vst.side} "
                                 f"Qty={res_vst.qty} @ {res_vst.entry_price} | SL={res_vst.sl_price}",
                                 flush=True,
                             )
                         else:
                             print(f"  [VST!] {p.symbol} min emir/bakiye sınırı nedeniyle VST'de atlandı", flush=True)
-                for sym, sd, _osl, nsl, _cr in rep.trail_moved:
-                    if sym in vst_open and sym in metas:
-                        vpos = vst_open[sym]
+                # Her açık VST pozisyonunun borsadaki SL emrini doğrula / tekilleştir (çökme & çift SL koruması)
+                vst_open_after = vst_adapter.fetch_open_positions()
+                for p in rep.open_positions:
+                    if p.symbol in vst_open_after and p.symbol in metas:
+                        vpos = vst_open_after[p.symbol]
                         vqty = float(vpos.get("contracts") or 0.0)
                         if vqty > 0:
-                            vst_adapter.update_stop_loss(sym, sd, vqty, nsl, metas[sym].tick)
-                            print(f"  [VST~] DEMO TRAIL SL GÜNCELLENDİ: {sym} {sd} -> {nsl}", flush=True)
+                            changed, sl_px = vst_adapter.sync_stop_loss(
+                                p.symbol, p.side, vqty, p.current_sl, metas[p.symbol].tick,
+                            )
+                            if changed:
+                                print(f"  [VST~] DEMO SL SENKRONİZE EDİLDİ: {p.symbol} {p.side} -> {sl_px}", flush=True)
+                snap = vst_adapter.fetch_live_snapshot()
+                snap["ts"] = datetime.now(timezone.utc).isoformat()
+                SCANNER_DIR.mkdir(parents=True, exist_ok=True)
+                VST_STATUS_FILE.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
             except Exception as exc:
                 print(f"[VST-HATA] Demo senkronizasyon hatası (Paper devam eder): {exc}", flush=True)
 
@@ -484,6 +497,7 @@ def main() -> int:
     # Otomatik Paper Bot komutları
     ap.add_argument("--paper", action="store_true", help="Otomatik sanal kasa (Paper Bot) modunu etkinleştir")
     ap.add_argument("--vst-demo", action="store_true", help="Paper işlemlerini BingX VST Sandbox Demo hesabına aynala (gerçek para yok)")
+    ap.add_argument("--full-lev", action="store_true", help="VST Demo'da Çapraz (CROSS) + coinin BingX maks kaldıracını (FullX) kullan (risk $ sabit kalır)")
     ap.add_argument("--max-pos", type=int, default=6, help="Paper modunda eşzamanlı maks açık pozisyon (varsayılan: 6)")
     ap.add_argument("--paper-status", action="store_true", help="Otomatik Paper Bot güncel karnesini yazdır (ağa çıkmaz)")
     ap.add_argument("--paper-reset", action="store_true", help="Paper Bot veritabanını sıfırla (yeni kasa ile başla)")
@@ -627,7 +641,7 @@ def main() -> int:
         run_scan(
             ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
             notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
-            paper_ledger=paper_ledger, vst_adapter=vst_adapter,
+            paper_ledger=paper_ledger, vst_adapter=vst_adapter, full_lev=args.full_lev,
         )
         return 0
 
@@ -635,7 +649,7 @@ def main() -> int:
         run_scan(
             ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
             notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
-            paper_ledger=paper_ledger, vst_adapter=vst_adapter,
+            paper_ledger=paper_ledger, vst_adapter=vst_adapter, full_lev=args.full_lev,
         )
         wait_s = seconds_until_next_close(args.tf, buffer_sec=15)
         nxt_ts = (datetime.now(timezone.utc) + timedelta(seconds=wait_s)).strftime("%Y-%m-%d %H:%M:%S UTC")
