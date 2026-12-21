@@ -58,13 +58,13 @@ PAPER_BOARD_FILE = SCANNER_DIR / "paper_dashboard.html"
 PAPER_DB_FILE = SCANNER_DIR / "paper_bot.db"
 PAPER_JSONL_FILE = SCANNER_DIR / "paper_trades.jsonl"
 LAST_SCAN_FILE = SCANNER_DIR / "last_scan.json"
-OHLCV_LIMIT = 180  # 4H x 180 = 30 gün (Donchian40 + ATR14 + SMA50 + EMA50 için fazlasıyla yeterli)
+OHLCV_LIMIT = 220  # 1H veya 4H için Donchian60 + ATR14 + SMA50 + 4H resample'a fazlasıyla yeterli
 
 
 def build_exchange() -> ccxt.Exchange:
     ex = ccxt.bingx({
         "enableRateLimit": True,
-        "rateLimit": 350,
+        "rateLimit": 550,
         "options": {"defaultType": "swap"},
     })
     ex.load_markets()
@@ -97,9 +97,9 @@ def is_tradfi_synthetic(symbol: str) -> bool:
     return base.startswith("NC") and base.endswith("2USD")
 
 
-def _retry_api(fn, *args, retries: int = 3, **kwargs):
+def _retry_api(fn, *args, retries: int = 5, **kwargs):
     """Geçici hız limiti (100410) veya ağ hatalarında üstel bekleme ile tekrar dener."""
-    delay = 0.8
+    delay = 1.5
     for attempt in range(retries):
         try:
             return fn(*args, **kwargs)
@@ -147,13 +147,13 @@ def select_symbols(
     return syms
 
 
-def fetch_closed_4h(ex: ccxt.Exchange, symbol: str, limit: int = OHLCV_LIMIT) -> pd.DataFrame:
-    """Son kapanmış 4H mumlarını çeker; kapanmamış son mumu kesinlikle atar (CLAUDE.md #3)."""
-    step_ms = 4 * 3600 * 1000
+def fetch_closed_ohlcv(ex: ccxt.Exchange, symbol: str, timeframe: str = "4h", limit: int = OHLCV_LIMIT) -> pd.DataFrame:
+    """Son kapanmış `timeframe` mumlarını çeker; kapanmamış son mumu kesinlikle atar (CLAUDE.md #3)."""
+    step_ms = int(pd.Timedelta(timeframe).total_seconds() * 1000)
     now_ms = ex.milliseconds()
     closed_until = (now_ms // step_ms) * step_ms  # Oluşmakta olan mumun başlangıcı
 
-    raw = _retry_api(ex.fetch_ohlcv, symbol, timeframe="4h", limit=limit)
+    raw = _retry_api(ex.fetch_ohlcv, symbol, timeframe=timeframe, limit=limit)
     rows = [r for r in raw if r[0] < closed_until]
     if not rows:
         return pd.DataFrame(columns=["ts", "open", "high", "low", "close", "volume"])
@@ -161,6 +161,11 @@ def fetch_closed_4h(ex: ccxt.Exchange, symbol: str, limit: int = OHLCV_LIMIT) ->
     df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
     df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
     return df
+
+
+def fetch_closed_4h(ex: ccxt.Exchange, symbol: str, limit: int = OHLCV_LIMIT) -> pd.DataFrame:
+    """Geriye dönük uyumluluk için 4H kısayolu."""
+    return fetch_closed_ohlcv(ex, symbol, timeframe="4h", limit=limit)
 
 
 def fetch_batch_funding(ex: ccxt.Exchange) -> dict[str, float]:
@@ -232,16 +237,18 @@ def run_scan(
     paper_syms = {p.symbol for p in paper_ledger.get_open_positions()} if paper_ledger else set()
     all_needed = list(dict.fromkeys(["BTC/USDT:USDT", *pos_syms, *paper_syms, *symbols]))
 
-    print(f"[TARAMA] {len(symbols)} BingX USDT vadeli sembol taranıyor (rejim={cfg.regime_mode})...", flush=True)
+    tf_u = cfg.timeframe.upper()
+    print(f"[TARAMA] {len(symbols)} BingX USDT vadeli sembol taranıyor (tf={tf_u}, don={cfg.don_len}, trail={cfg.trail_mult}ATR, rejim={cfg.regime_mode})...", flush=True)
 
     frames: dict[str, pd.DataFrame] = {}
     metas: dict[str, MarketMeta] = {}
     taker_fees: dict[str, Decimal] = {}
     errors: list[str] = []
 
-    # 1) Önce BTC 4H verisini ve toplu anlık funding oranlarını çek
-    btc_4h = fetch_closed_4h(ex, "BTC/USDT:USDT")
-    frames["BTC/USDT:USDT"] = btc_4h
+    # 1) Önce BTC 4H rejim verisini ve toplu anlık funding oranlarını çek
+    btc_4h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="4h", limit=180)
+    if cfg.timeframe == "4h":
+        frames["BTC/USDT:USDT"] = btc_4h
     btc_regime, btc_close, btc_ema = compute_btc_regime(btc_4h, cfg.regime_len)
     batch_funding = fetch_batch_funding(ex)
     print(f"[REJİM]  BTC 4H EMA{cfg.regime_len}: {btc_regime} (Close={btc_close:,.2f} | EMA={btc_ema:,.2f})", flush=True)
@@ -254,7 +261,7 @@ def run_scan(
         if sym not in ex.markets:
             continue
         try:
-            df = frames[sym] if sym in frames else fetch_closed_4h(ex, sym)
+            df = frames[sym] if sym in frames else fetch_closed_ohlcv(ex, sym, timeframe=cfg.timeframe, limit=OHLCV_LIMIT)
             frames[sym] = df
             meta = extract_meta(ex.markets[sym])
             metas[sym] = meta
@@ -302,7 +309,7 @@ def run_scan(
     print(f"AKTİF SİNYALLER ({len(signals)}) — RankVOL Hacim Öncelikli | Kasa=${cfg.equity} Risk=%{cfg.risk_pct}")
     print("=" * 96)
     if not signals:
-        print("  (Bu 4H kapanışında yeni aktif kırılım yok.)")
+        print(f"  (Bu {tf_u} kapanışında yeni aktif kırılım yok.)")
     for s in signals:
         fund_s = f"Fund {s.funding_rate:+.4f}%" if s.funding_rate is not None else "Fund -"
         ok_s = "" if s.min_order_ok else " [MİN EMİR ALTI]"
@@ -371,6 +378,7 @@ def run_scan(
                 vst_open = vst_adapter.fetch_open_positions()
                 print(f"[VST]    Demo Bakiye: {vst_bal:.2f} VST | Açık VST Pozisyon: {len(vst_open)}", flush=True)
                 vst_cfg = ScannerConfig(
+                    timeframe=cfg.timeframe,
                     don_len=cfg.don_len, atr_len=cfg.atr_len, vol_sma_len=cfg.vol_sma_len,
                     init_mult=cfg.init_mult, trail_mult=cfg.trail_mult,
                     regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,
@@ -404,10 +412,10 @@ def run_scan(
 
         if notify_tg:
             for p in rep.opened:
-                ok, info = send_telegram(format_paper_entry_card(p, sig_by_sym.get(p.symbol), btc_regime))
+                ok, info = send_telegram(format_paper_entry_card(p, sig_by_sym.get(p.symbol), btc_regime, timeframe=cfg.timeframe))
                 print(f"[BİLDİR] Paper Giriş ({p.symbol}): {info}", flush=True)
             for ct in rep.closed:
-                ok, info = send_telegram(format_paper_exit_card(ct, score))
+                ok, info = send_telegram(format_paper_exit_card(ct, score, timeframe=cfg.timeframe))
                 print(f"[BİLDİR] Paper Çıkış ({ct.symbol}): {info}", flush=True)
             # 00:00 UTC döngüsünde günlük karne gönder
             if datetime.now(timezone.utc).hour == 0:
@@ -439,9 +447,11 @@ def run_scan(
     return summary
 
 
-def seconds_until_next_4h_close(buffer_sec: int = 15) -> float:
+def seconds_until_next_close(timeframe: str = "4h", buffer_sec: int = 15) -> float:
+    """Sonraki `1h` veya `4h` UTC mum kapanışına + `buffer_sec` saniye kalana kadar bekleme süresi."""
     now = datetime.now(timezone.utc)
-    next_hour = ((now.hour // 4) + 1) * 4
+    step_h = 1 if timeframe == "1h" else 4
+    next_hour = ((now.hour // step_h) + 1) * step_h
     if next_hour >= 24:
         nxt = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     else:
@@ -449,10 +459,17 @@ def seconds_until_next_4h_close(buffer_sec: int = 15) -> float:
     return max((nxt - now).total_seconds() + buffer_sec, 5.0)
 
 
+def seconds_until_next_4h_close(buffer_sec: int = 15) -> float:
+    return seconds_until_next_close("4h", buffer_sec=buffer_sec)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Janitor Canlı BingX 4H Sniper Tarayıcı")
     ap.add_argument("--once", action="store_true", help="Tek seferlik tarama yap ve çık")
     ap.add_argument("--watch", action="store_true", help="Her 4H UTC kapanışında sürekli tara")
+    ap.add_argument("--tf", choices=("1h", "4h"), default="4h", help="Tarama mum dilimi: 1h (hızlı) veya 4h (varsayılan: 4h)")
+    ap.add_argument("--don-len", type=int, default=None, help="Donchian periyodu (varsayılan: 1h için 60, 4h için 40)")
+    ap.add_argument("--trail-mult", type=float, default=None, help="Chandelier Trail ATR çarpanı (varsayılan: 1h için 3.5, 4h için 3.0)")
     ap.add_argument("--top", type=int, default=80, help="24s hacme göre en likit N sembol (varsayılan: 80)")
     ap.add_argument("--all", action="store_true", help="Tüm aktif BingX USDT vadeli coinlerini tara")
     ap.add_argument("--min-vol", type=float, default=2_000_000.0, help="Minimum 24s USDT hacmi (varsayılan: 2M)")
@@ -584,7 +601,12 @@ def main() -> int:
         ap.print_help()
         return 0
 
+    don_len = args.don_len if args.don_len is not None else (60 if args.tf == "1h" else 40)
+    trail_mult = args.trail_mult if args.trail_mult is not None else (3.5 if args.tf == "1h" else 3.0)
     cfg = ScannerConfig(
+        timeframe=args.tf,
+        don_len=don_len,
+        trail_mult=trail_mult,
         regime_mode=args.regime,
         equity=args.equity,
         risk_pct=args.risk,
@@ -615,9 +637,9 @@ def main() -> int:
             notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
             paper_ledger=paper_ledger, vst_adapter=vst_adapter,
         )
-        wait_s = seconds_until_next_4h_close(buffer_sec=15)
+        wait_s = seconds_until_next_close(args.tf, buffer_sec=15)
         nxt_ts = (datetime.now(timezone.utc) + timedelta(seconds=wait_s)).strftime("%Y-%m-%d %H:%M:%S UTC")
-        print(f"\n[BEKLE]  Sonraki 4H kapanış taraması: {nxt_ts} ({wait_s/60:.1f} dk sonra)...", flush=True)
+        print(f"\n[BEKLE]  Sonraki {args.tf.upper()} kapanış taraması: {nxt_ts} ({wait_s/60:.1f} dk sonra)...", flush=True)
         time.sleep(wait_s)
 
 

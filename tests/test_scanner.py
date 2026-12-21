@@ -192,3 +192,71 @@ def test_tradfi_synthetic_filter():
     assert is_tradfi_synthetic("BTC/USDT:USDT") is False
     assert is_tradfi_synthetic("SOL/USDT:USDT") is False
 
+
+def _make_1h_df(closes: list[float], spread: float = 0.3, vol: list[float] | None = None) -> pd.DataFrame:
+    n = len(closes)
+    ts = pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC")
+    c = np.array(closes, dtype=float)
+    o = np.roll(c, 1)
+    o[0] = c[0]
+    h = np.maximum(o, c) + spread
+    l = np.minimum(o, c) - spread
+    v = np.array(vol if vol is not None else [1000.0] * n, dtype=float)
+    return pd.DataFrame({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
+
+
+def test_1h_donchian60_with_btc_4h_and_own_4h_causal_resample():
+    # 150 bars gentle uptrend (85 -> 100) + 64 bars flat consolidation around 100 + breakout to 115
+    # So OWN_4H EMA50 (~97.5) is clearly BULLISH even before the breakout bar closes a 4H candle.
+    closes = (
+        [85.0 + i * 0.1 for i in range(150)]
+        + [100.0 + (0.15 if i % 2 == 0 else -0.15) for i in range(64)]
+        + [115.0]
+    )
+    vols = [1000.0] * (len(closes) - 1) + [2800.0]
+    df_1h = _make_1h_df(closes, spread=0.25, vol=vols)
+    btc_4h_bull = _make_4h_df([80000.0 + i * 80.0 for i in range(80)], spread=50.0)
+    btc_4h_bear = _make_4h_df([90000.0 - i * 80.0 for i in range(80)], spread=50.0)
+
+    cfg_btc = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="BTC_4H",
+        equity=Decimal("10"), risk_pct=Decimal("5"), max_lev=Decimal("5"),
+    )
+    sigs, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bull, META_STD, cfg_btc)
+    assert len(sigs) == 1
+    assert sigs[0].side == "LONG"
+    assert "1H" in sigs[0].why_tr
+    expected_close_ts = (df_1h["ts"].iloc[-1] + pd.Timedelta("1h")).isoformat()
+    assert sigs[0].bar_close_ts == expected_close_ts
+
+    # Blocked when BTC 4H is BEAR
+    sigs_blocked, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_btc)
+    assert sigs_blocked == []
+
+    # Allowed in OWN_4H mode via causal 1H -> 4H resampling
+    cfg_own = ScannerConfig(timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="OWN_4H")
+    sigs_own, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_own)
+    assert len(sigs_own) == 1
+    assert sigs_own[0].side == "LONG"
+
+
+def test_1h_schedule_and_telegram_card_interval():
+    from scripts.scanner import seconds_until_next_close
+    from src.scanner.notify import format_paper_entry_card
+    from src.scanner.paper_bot import PaperPos
+
+    wait_1h = seconds_until_next_close("1h", buffer_sec=15)
+    assert 0 < wait_1h <= 3615
+
+    pos = PaperPos(
+        pos_id=1, symbol="SOL/USDT:USDT", side="LONG", kind="S1_BREAKOUT",
+        entry_ts="2026-12-21T10:00:00+00:00", entry_price=100.0, initial_sl=96.0,
+        current_sl=96.0, peak=100.5, qty=0.2, notional=20.0, risk_usd=0.8,
+        entry_fee=0.01, funding_paid=0.0, last_bar_ts="2026-12-21T10:00:00+00:00",
+        breakout_level=99.5, vol_ratio=2.1, why_tr="1H test",
+    )
+    txt = format_paper_entry_card(pos, None, "BULL", timeframe="1h")
+    assert "interval=60" in txt
+    assert "· 1H" in txt
+
+
