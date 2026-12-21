@@ -8,7 +8,16 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
-**2026-12-21 — Otomatik Paper Bot Motoru (`feat/auto-paper-bot`):**
+**2026-12-21 — Üçlü Kilitli BingX VST Demo Adaptörü + Telegram Oto-Kurulum (`feat/vst-demo-execution`):**
+- **BingX VST Demo Adaptörü (`src/scanner/vst_adapter.py`):** Yalnızca `open-api-vst.bingx.com`
+  sandbox ucuna üçlü kilitli (`BINGX_SANDBOX_ONLY=true` + `set_sandbox_mode(True)` + her çağrıda
+  URL assert). Hedge Mode (`dualSidePosition`) otomatik tespit, deterministik `clientOrderId`,
+  SL kurulamazsa acil pozisyon kapama ve Chandelier Trail SL iptal+yenileme.
+- **CLI (`scripts/scanner.py`):** `--vst-demo` (Paper işlemlerini canlı BingX VST Demo hesabına aynalar)
+  ve `--tg-setup <BOT_TOKEN>` (otomatik Chat ID bulup `.env`'ye yazar ve test mesajı atar).
+- **Testler:** `tests/test_vst_adapter.py` (6 yeni çevrimdışı test) → **554 geçiyor**.
+
+**2026-12-21 — Otomatik Paper Bot Motoru (`feat/auto-paper-bot`, PR #65):**
 - **Otomatik Sanal Kasa (`src/scanner/paper_bot.py`):** `PaperLedger` SQLite (`logs/scanner/paper_bot.db`)
   + append-only JSONL (`logs/scanner/paper_trades.jsonl`). Canlı BingX USDT vadeli taramasında bulduğu
   S1/S3 sinyallerine RankVOL sırasıyla otomatik sanal giriş yapar (`--paper --top 80 --equity 100 --risk 1.5 --max-pos 6`),

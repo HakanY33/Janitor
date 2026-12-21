@@ -49,6 +49,7 @@ from src.scanner.s1_donchian import (
     compute_trail_update,
     evaluate_symbol,
 )
+from src.scanner.vst_adapter import BingxVstDemoAdapter
 
 SCANNER_DIR = Path("logs/scanner")
 POSITIONS_FILE = SCANNER_DIR / "positions.json"
@@ -223,6 +224,7 @@ def run_scan(
     notify_tg: bool,
     include_tradfi: bool = False,
     paper_ledger: PaperLedger | None = None,
+    vst_adapter: BingxVstDemoAdapter | None = None,
 ) -> dict:
     symbols = select_symbols(ex, top_n=top_n, min_quote_vol=min_quote_vol, include_tradfi=include_tradfi)
     positions = load_positions()
@@ -362,6 +364,44 @@ def run_scan(
         print(f"[PAPER]  Günlük Kontrol Panosu: {paper_board.resolve()}", flush=True)
         paper_summary = {"score": score, "opened": len(rep.opened), "closed": len(rep.closed), "board": str(paper_board)}
 
+        # Opsiyonel BingX VST Demo (Sandbox-Only) aynalama
+        if vst_adapter is not None:
+            try:
+                vst_bal = vst_adapter.fetch_vst_balance()
+                vst_open = vst_adapter.fetch_open_positions()
+                print(f"[VST]    Demo Bakiye: {vst_bal:.2f} VST | Açık VST Pozisyon: {len(vst_open)}", flush=True)
+                vst_cfg = ScannerConfig(
+                    don_len=cfg.don_len, atr_len=cfg.atr_len, vol_sma_len=cfg.vol_sma_len,
+                    init_mult=cfg.init_mult, trail_mult=cfg.trail_mult,
+                    regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,
+                    equity=vst_bal if vst_bal > 0 else cfg.equity,
+                    risk_pct=cfg.risk_pct, max_lev=cfg.max_lev, near_pct=cfg.near_pct,
+                )
+                for p in rep.opened:
+                    if p.symbol in vst_open:
+                        continue
+                    card = sig_by_sym.get(p.symbol)
+                    meta = metas.get(p.symbol)
+                    if card and meta:
+                        res_vst = vst_adapter.open_position_with_sl(card, meta, vst_cfg, leverage=int(cfg.max_lev))
+                        if res_vst:
+                            print(
+                                f"  [VST+] DEMO EMİR AÇILDI: {res_vst.symbol} {res_vst.side} "
+                                f"Qty={res_vst.qty} @ {res_vst.entry_price} | SL={res_vst.sl_price}",
+                                flush=True,
+                            )
+                        else:
+                            print(f"  [VST!] {p.symbol} min emir/bakiye sınırı nedeniyle VST'de atlandı", flush=True)
+                for sym, sd, _osl, nsl, _cr in rep.trail_moved:
+                    if sym in vst_open and sym in metas:
+                        vpos = vst_open[sym]
+                        vqty = float(vpos.get("contracts") or 0.0)
+                        if vqty > 0:
+                            vst_adapter.update_stop_loss(sym, sd, vqty, nsl, metas[sym].tick)
+                            print(f"  [VST~] DEMO TRAIL SL GÜNCELLENDİ: {sym} {sd} -> {nsl}", flush=True)
+            except Exception as exc:
+                print(f"[VST-HATA] Demo senkronizasyon hatası (Paper devam eder): {exc}", flush=True)
+
         if notify_tg:
             for p in rep.opened:
                 ok, info = send_telegram(format_paper_entry_card(p, sig_by_sym.get(p.symbol), btc_regime))
@@ -426,9 +466,11 @@ def main() -> int:
 
     # Otomatik Paper Bot komutları
     ap.add_argument("--paper", action="store_true", help="Otomatik sanal kasa (Paper Bot) modunu etkinleştir")
+    ap.add_argument("--vst-demo", action="store_true", help="Paper işlemlerini BingX VST Sandbox Demo hesabına aynala (gerçek para yok)")
     ap.add_argument("--max-pos", type=int, default=6, help="Paper modunda eşzamanlı maks açık pozisyon (varsayılan: 6)")
     ap.add_argument("--paper-status", action="store_true", help="Otomatik Paper Bot güncel karnesini yazdır (ağa çıkmaz)")
     ap.add_argument("--paper-reset", action="store_true", help="Paper Bot veritabanını sıfırla (yeni kasa ile başla)")
+    ap.add_argument("--tg-setup", metavar="BOT_TOKEN", help="Gerçek @BotFather tokeni ile Chat ID bulup .env dosyasına kaydet")
 
     # Pozisyon takip komutları
     ap.add_argument("--add-pos", nargs=4, metavar=("SYMBOL", "SIDE", "ENTRY", "INIT_SL"),
@@ -469,6 +511,46 @@ def main() -> int:
         for p in pos_list:
             print(f"{p.symbol:18s} {p.side:5s} | Giriş={p.entry} | İlkSL={p.initial_sl} | GüncelSL={p.current_sl} | Açılış={p.opened_ts[:16]}")
         return 0
+
+    if args.tg_setup:
+        import urllib.request
+        tok = args.tg_setup.strip()
+        url = f"https://api.telegram.org/bot{tok}/getUpdates"
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        chat_id = None
+        for upd in reversed(data.get("result") or []):
+            msg_obj = upd.get("message") or upd.get("channel_post") or {}
+            chat = msg_obj.get("chat") or {}
+            if chat.get("id") is not None:
+                chat_id = str(chat["id"])
+                break
+        if not chat_id:
+            print("Chat ID bulunamadı! Önce Telegram'da kendi botunu açıp '/start' yaz, sonra bu komutu tekrar çalıştır.")
+            return 1
+        env_path = Path(".env")
+        lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+        out_lines, has_tok, has_cid = [], False, False
+        for ln in lines:
+            if ln.startswith("TELEGRAM_BOT_TOKEN="):
+                out_lines.append(f"TELEGRAM_BOT_TOKEN={tok}")
+                has_tok = True
+            elif ln.startswith("TELEGRAM_CHAT_ID="):
+                out_lines.append(f"TELEGRAM_CHAT_ID={chat_id}")
+                has_cid = True
+            else:
+                out_lines.append(ln)
+        if not has_tok:
+            out_lines.append(f"TELEGRAM_BOT_TOKEN={tok}")
+        if not has_cid:
+            out_lines.append(f"TELEGRAM_CHAT_ID={chat_id}")
+        env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        import os
+        os.environ["TELEGRAM_BOT_TOKEN"] = tok
+        os.environ["TELEGRAM_CHAT_ID"] = chat_id
+        ok, info = send_telegram("✅ *Janitor Telegram bağlantısı hazır!* Yeni sinyaller ve günlük karneler buraya düşecek.")
+        print(f"Telegram kurulumu tamamlandı (Chat ID={chat_id}): {info}")
+        return 0 if ok else 1
 
     if args.paper_reset:
         for p in (PAPER_DB_FILE, PAPER_JSONL_FILE):
@@ -514,13 +596,16 @@ def main() -> int:
         PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
         if args.paper else None
     )
+    vst_adapter = BingxVstDemoAdapter() if args.vst_demo else None
+    if args.vst_demo and paper_ledger is None:
+        paper_ledger = PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
     ex = build_exchange()
 
     if args.once:
         run_scan(
             ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
             notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
-            paper_ledger=paper_ledger,
+            paper_ledger=paper_ledger, vst_adapter=vst_adapter,
         )
         return 0
 
@@ -528,7 +613,7 @@ def main() -> int:
         run_scan(
             ex, cfg, top_n=top_n, min_quote_vol=args.min_vol,
             notify_tg=not args.no_telegram, include_tradfi=args.include_tradfi,
-            paper_ledger=paper_ledger,
+            paper_ledger=paper_ledger, vst_adapter=vst_adapter,
         )
         wait_s = seconds_until_next_4h_close(buffer_sec=15)
         nxt_ts = (datetime.now(timezone.utc) + timedelta(seconds=wait_s)).strftime("%Y-%m-%d %H:%M:%S UTC")
