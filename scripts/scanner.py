@@ -404,6 +404,14 @@ def run_scan(
                             )
                         else:
                             print(f"  [VST!] {p.symbol} min emir/bakiye sınırı nedeniyle VST'de atlandı", flush=True)
+                # TIME_STOP ile kapanan Paper pozisyonlarını VST Demo'da da piyasa emriyle kapat
+                for ct in rep.closed:
+                    if ct.reason == "TIME_STOP" and ct.symbol in vst_open:
+                        vpos = vst_open[ct.symbol]
+                        vqty = float(vpos.get("contracts") or 0.0)
+                        if vqty > 0:
+                            vst_adapter.close_position_market(ct.symbol, ct.side, vqty)
+                            print(f"  [VST×] DEMO TIME_STOP KAPATILDI: {ct.symbol} {ct.side} Qty={vqty}", flush=True)
                 # Her açık VST pozisyonunun borsadaki SL emrini doğrula / tekilleştir (çökme & çift SL koruması)
                 vst_open_after = vst_adapter.fetch_open_positions()
                 for p in rep.open_positions:
@@ -457,6 +465,7 @@ def run_scan(
         ok, info = send_telegram(msg)
         print(f"[BİLDİR] {info}", flush=True)
 
+    summary["frames"] = frames
     return summary
 
 
@@ -489,7 +498,10 @@ def main() -> int:
     ap.add_argument("--equity", type=Decimal, default=Decimal("100"), help="Kasa büyüklüğü (USDT)")
     ap.add_argument("--risk", type=Decimal, default=Decimal("1.5"), help="İşlem başına risk yüzdesi (varsayılan: 1.5)")
     ap.add_argument("--max-lev", type=Decimal, default=Decimal("3"), help="Pozisyon başına maks kaldıraç (varsayılan: 3)")
-    ap.add_argument("--regime", choices=REGIME_MODES, default="BTC_4H", help="Rejim filtresi modu")
+    ap.add_argument("--regime", choices=REGIME_MODES, default=None, help="Rejim filtresi modu (varsayılan: 1h için DUAL_4H, 4h için BTC_4H)")
+    ap.add_argument("--min-vol-ratio", type=float, default=None, help="S1 kırılım minimum hacim/SMA20 oranı (varsayılan: 1h için 1.2, 4h için 0.0)")
+    ap.add_argument("--time-stop", type=int, default=None, help="Ölü işlem kesici bar sayısı (varsayılan: 1h için 24, 4h için 0)")
+    ap.add_argument("--enable-s3", action="store_true", help="1H modunda S3 Funding Squeeze'i zorla aç (varsayılan: 1H'de kapalı, 4H'de açık)")
     ap.add_argument("--near-pct", type=float, default=1.5, help="İzleme listesi yakınlık eşiği (%)")
     ap.add_argument("--include-tradfi", action="store_true", help="BingX sentetik hisse/emtia (NC*2USD) kontratlarını da dahil et")
     ap.add_argument("--no-telegram", action="store_true", help="Telegram bildirimini devre dışı bırak")
@@ -617,15 +629,22 @@ def main() -> int:
 
     don_len = args.don_len if args.don_len is not None else (60 if args.tf == "1h" else 40)
     trail_mult = args.trail_mult if args.trail_mult is not None else (3.5 if args.tf == "1h" else 3.0)
+    regime_mode = args.regime if args.regime is not None else ("DUAL_4H" if args.tf == "1h" else "BTC_4H")
+    min_vol_ratio = args.min_vol_ratio if args.min_vol_ratio is not None else (1.2 if args.tf == "1h" else 0.0)
+    time_stop_bars = args.time_stop if args.time_stop is not None else (24 if args.tf == "1h" else 0)
+    enable_s3 = True if (args.tf == "4h" or args.enable_s3) else False
     cfg = ScannerConfig(
         timeframe=args.tf,
         don_len=don_len,
         trail_mult=trail_mult,
-        regime_mode=args.regime,
+        regime_mode=regime_mode,
         equity=args.equity,
         risk_pct=args.risk,
         max_lev=args.max_lev,
         near_pct=args.near_pct,
+        min_vol_ratio=min_vol_ratio,
+        enable_s3=enable_s3,
+        time_stop_bars=time_stop_bars,
     )
     top_n = None if args.all else args.top
     paper_ledger = (

@@ -295,6 +295,17 @@ class BingxVstDemoAdapter:
         self.ex.create_order(symbol, "STOP_MARKET", exit_side, qty, None, params=sl_params)
         return True, sl_f
 
+    def close_position_market(self, symbol: str, pos_side: str, qty: float) -> str:
+        """TIME_STOP vb. kapanışlarda açık SL emirlerini temizleyip pozisyonu piyasa emriyle kapatır."""
+        assert_sandbox_only(self.ex)
+        exit_side = "sell" if pos_side.upper() == "LONG" else "buy"
+        for o in self.ex.fetch_open_orders(symbol):
+            if self._is_stop_order_for_pos(o, exit_side, pos_side):
+                self.ex.cancel_order(o["id"], symbol)
+        close_params = self._pos_side_params(pos_side.upper(), closing=True)
+        ord_res = self.ex.create_order(symbol, "market", exit_side, qty, None, params=close_params)
+        return str(ord_res.get("id") or "")
+
     def fetch_live_snapshot(self) -> dict:
         """Dashboard için güncel VST bakiye, açık pozisyon ve doğrulanmış SL özeti üretir."""
         assert_sandbox_only(self.ex)

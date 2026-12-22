@@ -158,3 +158,20 @@ def test_sync_stop_loss_deduplicates_bingx_normalized_market_stop_orders(monkeyp
     assert sl_px2 == 120.14
     assert ex.cancel_order.call_count == 0
     assert ex.create_order.call_count == 0
+
+
+def test_close_position_market_cancels_sl_and_closes(monkeypatch):
+    monkeypatch.setenv("BINGX_SANDBOX_ONLY", "true")
+    ex = _mock_vst_exchange(sandbox=True, hedged=True)
+    ex.fetch_open_orders.return_value = [
+        {"id": "sl-99", "type": "market", "side": "buy", "info": {"type": "STOP_MARKET", "stopPrice": "120.0", "positionSide": "SHORT"}},
+    ]
+    ex.create_order.side_effect = [{"id": "close-mkt-1"}]
+    adapter = BingxVstDemoAdapter(ex=ex)
+
+    oid = adapter.close_position_market("QNT/USDT:USDT", "SHORT", 0.14)
+    assert oid == "close-mkt-1"
+    ex.cancel_order.assert_called_once_with("sl-99", "QNT/USDT:USDT")
+    ex.create_order.assert_called_once_with(
+        "QNT/USDT:USDT", "market", "buy", 0.14, None, params={"positionSide": "SHORT"}
+    )

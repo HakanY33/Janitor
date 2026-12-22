@@ -260,3 +260,32 @@ def test_1h_schedule_and_telegram_card_interval():
     assert "· 1H" in txt
 
 
+def test_s1_v2_dual_4h_vol_gate_and_disable_s3():
+    # Uptrend coin + flat consolidation + breakout
+    closes = (
+        [85.0 + i * 0.1 for i in range(150)]
+        + [100.0 + (0.15 if i % 2 == 0 else -0.15) for i in range(64)]
+        + [115.0]
+    )
+    btc_bull = _make_4h_df([80000.0 + i * 80.0 for i in range(80)], spread=50.0)
+    btc_bear = _make_4h_df([90000.0 - i * 80.0 for i in range(80)], spread=50.0)
+
+    # Low volume (0.8x) blocked when min_vol_ratio=1.2
+    df_low_vol = _make_1h_df(closes, spread=0.25, vol=[1000.0] * (len(closes) - 1) + [800.0])
+    cfg_v2 = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24,
+    )
+    sigs_low, _ = evaluate_symbol("SOL/USDT:USDT", df_low_vol, btc_bull, META_STD, cfg_v2, funding_rates=[-0.0003, -0.0003, -0.0003])
+    assert sigs_low == []  # Both S1 (low vol) and S3 (disabled) blocked!
+
+    # Strong volume (2.0x) + BTC BULL + OWN_4H BULL -> triggers S1 LONG
+    df_hi_vol = _make_1h_df(closes, spread=0.25, vol=[1000.0] * (len(closes) - 1) + [2000.0])
+    sigs_ok, _ = evaluate_symbol("SOL/USDT:USDT", df_hi_vol, btc_bull, META_STD, cfg_v2)
+    assert len(sigs_ok) == 1 and sigs_ok[0].side == "LONG"
+
+    # BTC BEAR conflicts with OWN_4H BULL -> DUAL_4H blocks LONG
+    sigs_conflict, _ = evaluate_symbol("SOL/USDT:USDT", df_hi_vol, btc_bear, META_STD, cfg_v2)
+    assert sigs_conflict == []
+
+
