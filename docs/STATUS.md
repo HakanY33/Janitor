@@ -8,6 +8,12 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-22 — `Janitor S1 v2.0` Yükseltmesi (`DUAL_4H` + `Vol≥1.2×` + `24h Time-Stop` + `S3` 1H Kapalı + Arena MTM Fix, `feat/s1-v2-upgrade`):**
+- **H-IMP 40-Coin Kanıtı:** `DUAL_4H (BTC_4H + OWN_4H)` + `vol >= 1.2× SMA20` + `24h Time-Stop (< +0.5R)` kombinasyonu OOS WR'yi `%36.7 → %43.1`, OOS PF'yi `1.58 → 1.75` (6 bps'te `1.65`), OOS DD'yi `%48.2 → %32.9` yaptı ve Soğuk 20 altcoin kasasını `\$253 → \$426` (`6 bps`: `\$155 → \$297`) sıçrattı. `S3` 1H'de Soğuk 20 PF `0.66` çıktığı için 1H'de kapatıldı (4H'de açık). `PDH/PDL 15m` (`-2.984 R`), sabit TP `4–6R`, `Step-Trail` ve `LowVol MR` elendi.
+- **Kod (`s1_donchian.py`, `paper_bot.py`, `vst_adapter.py`, `scanner.py`, `arena.py`):** `DUAL_4H` rejimi, `min_vol_ratio=1.2`, `enable_s3=False` (1H), `time_stop_bars=24` (+ VST `close_position_market` aynalama) ve Arena üst kartında gerçek MTM açık PnL hesabı eklendi.
+- **Bağımsız Denetim Paketi:** `logs/janitor_s1_v2_ozet.md` + `logs/janitor_s1_v2.pine`.
+- **Testler:** +3 yeni birim testi → **565 geçiyor**.
+
 **2026-12-21 — Yerel Windows 7/24 Arka Plan Arena + Uyku Koruması + Cloudflare Telefon Tüneli (`feat/local-always-on-tunnel`):**
 - **Windows Uyku Koruması & Oto-Tünel (`src/scanner/runtime_utils.py`, `scripts/arena.py`):**
   `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` ile ekran kapanırken sistem uykusunu engeller; `--tunnel` bayrağı `cloudflared` Quick Tunnel (`https://*.trycloudflare.com`) açıp token korumalı canlı HTTPS pano linkini otomatik Telegram'a yollar; `ensure_env_token()` `.env` içinde kalıcı `ARENA_WEB_TOKEN` saklar.

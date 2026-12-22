@@ -158,3 +158,36 @@ def test_runtime_utils_tunnel_parser_and_env_token(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("ARENA_WEB_TOKEN", raising=False)
     tok2 = ensure_env_token(env_path=env_file)
     assert tok2 == tok1
+
+
+def test_paper_bot_time_stop_closes_stalled_trade_at_24h(tmp_path: Path):
+    from src.scanner.paper_bot import PaperLedger
+    from src.scanner.s1_donchian import SignalCard
+
+    led = PaperLedger(tmp_path / "p.db", tmp_path / "p.jsonl", start_equity=10.0, max_concurrent=4)
+    cfg = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        equity=Decimal("10"), risk_pct=Decimal("5"), max_lev=Decimal("5"),
+        time_stop_bars=24,
+    )
+    # 20 warmup bars + 25 flat 1H bars around 100 (stalled < +0.5R)
+    ts = pd.date_range("2026-12-20T00:00:00Z", periods=45, freq="1h", tz="UTC")
+    df = pd.DataFrame({
+        "ts": ts, "open": [100.0] * 45, "high": [100.4] * 45, "low": [99.6] * 45,
+        "close": [100.0] * 45, "volume": [1500.0] * 45,
+    })
+    entry_ts = (ts[19] + pd.Timedelta("1h")).isoformat()
+    card = SignalCard(
+        symbol="SOL/USDT:USDT", side="LONG", kind="S1_BREAKOUT", bar_close_ts=entry_ts,
+        entry=100.0, initial_sl=96.0, stop_pct=4.0, breakout_level=99.8, atr=1.6,
+        vol_ratio=1.5, funding_rate=0.0, regime_label="DUAL_4H", risk_usd=0.5, qty=0.12,
+        notional=12.0, margin_at_max_lev=2.4, min_order_ok=True, dist_to_breakout_pct=0.0, why_tr="ts",
+    )
+    # Open on bar 19
+    rep0 = led.process_cycle(cfg, [card], {"SOL/USDT:USDT": df.iloc[:20].reset_index(drop=True)}, {"SOL/USDT:USDT": META}, {})
+    assert len(rep0.opened) == 1
+
+    # Advance 25 flat bars -> TIME_STOP triggers at 24h because cur_r (~0.0) < 0.5R
+    rep1 = led.process_cycle(cfg, [], {"SOL/USDT:USDT": df}, {"SOL/USDT:USDT": META}, {})
+    assert len(rep1.closed) == 1
+    assert rep1.closed[0].reason == "TIME_STOP"

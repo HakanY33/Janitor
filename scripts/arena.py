@@ -131,7 +131,7 @@ def run_hawk_cycle(
         print(f"  [HAWK+] AÇILDI ({p.tag}): {p.symbol} {p.side} @ {p.entry_price} | SL={p.initial_sl} TP1={p.tp1_price} TP2={p.tp2_price}", flush=True)
     for ct in rep.closed:
         print(f"  [HAWK×] KAPANDI: {ct.symbol} {ct.side} -> {ct.result} | {ct.net_r:+.2f}R ({ct.net_pnl:+.2f}$)", flush=True)
-    return score, len(symbols)
+    return score, len(symbols), frames_15m
 
 
 def format_arena_daily_tg(jan_sc: dict, hawk_sc: dict, vst_snap: dict | None, btc_regime: str, btc_close: float) -> str:
@@ -170,9 +170,11 @@ def rebuild_arena_outputs(
     jan_universe: int,
     hawk_universe: int,
     web_token: str,
+    jan_frames: dict[str, pd.DataFrame] | None = None,
+    hawk_frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict:
-    jan_sc = jan_ledger.scorecard()
-    hawk_sc = hawk_ledger.scorecard()
+    jan_sc = jan_ledger.scorecard(jan_frames)
+    hawk_sc = hawk_ledger.scorecard(hawk_frames)
     vst_snap = _load_vst_snapshot()
     write_arena_dashboard(
         ARENA_BOARD_FILE,
@@ -262,8 +264,9 @@ def main() -> int:
             print("[TÜNEL]  Uyarı: cloudflared bulunamadı veya 20 sn içinde link alınamadı (yerel ağ erişimi aktif).", flush=True)
 
     jan_cfg = ScannerConfig(
-        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="BTC_4H",
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
         equity=args.equity, risk_pct=args.risk, max_lev=args.max_lev,
+        min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24,
     )
     jan_ledger = PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
     hawk_ledger = HawkLedger(HAWK_DB_FILE, HAWK_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
@@ -271,6 +274,7 @@ def main() -> int:
     ex = build_exchange()
 
     cache_4h: dict[str, pd.DataFrame] = {}
+    last_jan_frames: dict[str, pd.DataFrame] = {}
     last_jan_hour: str | None = None
     last_daily_date: str | None = None
     jan_universe = 0
@@ -279,13 +283,13 @@ def main() -> int:
     btc_close = 0.0
 
     def _one_tick(force_janitor: bool = False) -> None:
-        nonlocal last_jan_hour, last_daily_date, jan_universe, hawk_universe, btc_regime, btc_close
+        nonlocal last_jan_hour, last_daily_date, jan_universe, hawk_universe, btc_regime, btc_close, last_jan_frames
         now = datetime.now(timezone.utc)
         hour_key = now.strftime("%Y-%m-%dT%H")
         run_jan = force_janitor or (hour_key != last_jan_hour)
 
         if run_jan:
-            print(f"\n[ARENA]  === SAATLİK JANITOR 1H + VST DÖNGÜSÜ ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
+            print(f"\n[ARENA]  === SAATLİK JANITOR S1 v2.0 (1H DUAL_4H + VOL>=1.2x + TS24h) + VST ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
             res = run_scan(
                 ex, jan_cfg, top_n=args.jan_top, min_quote_vol=args.min_vol,
                 notify_tg=not args.no_telegram, include_tradfi=False,
@@ -294,21 +298,25 @@ def main() -> int:
             btc_regime = res["btc_regime"]
             btc_close = float(res["btc_close"])
             jan_universe = int(res["scanned"])
+            last_jan_frames = res.get("frames") or last_jan_frames
             last_jan_hour = hour_key
         else:
             btc_4h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="4h", limit=120)
             btc_regime, btc_close, _ = compute_btc_regime(btc_4h, 50)
 
         print(f"\n[ARENA]  === 15DK RC HAWK V4.0 DÖNGÜSÜ ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
-        _, hawk_universe = run_hawk_cycle(
+        _, hawk_universe, hawk_frames = run_hawk_cycle(
             ex, hawk_ledger, jan_cfg, hawk_top=args.hawk_top,
             min_quote_vol=max(args.min_vol, 1_000_000.0),
             cache_4h=cache_4h, refresh_4h=run_jan,
         )
+        # Açık Janitor pozisyonları için en taze 15m/1H kapanış fiyatlarını MTM hesabına aktar
+        mtm_jan_frames = {**last_jan_frames, **hawk_frames}
 
         summary = rebuild_arena_outputs(
             jan_ledger, hawk_ledger, btc_regime, btc_close,
             jan_universe, hawk_universe, web_token,
+            jan_frames=mtm_jan_frames, hawk_frames=hawk_frames,
         )
         print(f"[ARENA]  Birleşik Pano güncellendi: {ARENA_BOARD_FILE.resolve()}", flush=True)
 

@@ -15,7 +15,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 import numpy as np
 import pandas as pd
 
-REGIME_MODES = ("BTC_4H", "OWN_4H", "OWN_1D", "NONE")
+REGIME_MODES = ("DUAL_4H", "BTC_4H", "OWN_4H", "OWN_1D", "NONE")
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,9 @@ class ScannerConfig:
     risk_pct: Decimal = Decimal("1.5")
     max_lev: Decimal = Decimal("3")
     near_pct: float = 1.5  # Kırılıma %1.5 veya daha yakın olanlar izleme listesine girer
+    min_vol_ratio: float = 0.0   # S1 kırılımı için minimum hacim / SMA(20) eşiği (v2.0 1H: 1.2)
+    enable_s3: bool = True       # S3 Funding Squeeze (4H'de kârlı; 1H v2.0'da kapalı)
+    time_stop_bars: int = 0      # Ölü işlem kesici: N bar sonra kâr < +0.5R ise kapat (1H v2.0: 24)
 
 
 @dataclass
@@ -257,27 +260,34 @@ def evaluate_symbol(
     tf_lbl = cfg.timeframe.upper()
     bar_close_ts = (pd.Timestamp(ts.iloc[-1]) + tf_delta).isoformat()
 
+    def _calc_own_4h() -> str:
+        if cfg.timeframe == "4h":
+            return "BULL" if last_c > float(e50[-1]) else "BEAR"
+        # 1H veriden yalnızca tamamlanmış 4H mumlarını örnekle (look-ahead yok)
+        d4 = df_4h.set_index("ts").resample("4h", label="left", closed="left").agg({"close": "last"})
+        cnt = df_4h.set_index("ts")["close"].resample("4h", label="left", closed="left").count()
+        n_per_4h = max(int(pd.Timedelta("4h") // tf_delta), 1)
+        d4 = d4[cnt == n_per_4h].dropna()
+        if len(d4) >= cfg.regime_len + 1:
+            c4 = d4["close"].to_numpy(dtype=float)
+            e4 = ema(c4, cfg.regime_len)
+            return "BULL" if (not math.isnan(e4[-1]) and c4[-1] > e4[-1]) else "BEAR"
+        return "BULL" if last_c > float(e50[-1]) else "BEAR"
+
     # Rejim belirleme
-    if cfg.regime_mode == "BTC_4H":
+    if cfg.regime_mode == "DUAL_4H":
+        btc_state, _, _ = compute_btc_regime(btc_4h, cfg.regime_len)
+        own_state = _calc_own_4h()
+        allow_long = (btc_state == "BULL") and (own_state == "BULL")
+        allow_short = (btc_state == "BEAR") and (own_state == "BEAR")
+        reg_lbl = f"Çift 4H EMA{cfg.regime_len}: BTC={btc_state} & Coin={own_state}"
+    elif cfg.regime_mode == "BTC_4H":
         reg_state, _, _ = compute_btc_regime(btc_4h, cfg.regime_len)
         allow_long = reg_state == "BULL"
         allow_short = reg_state == "BEAR"
         reg_lbl = f"BTC 4H EMA{cfg.regime_len}: {reg_state}"
     elif cfg.regime_mode == "OWN_4H":
-        if cfg.timeframe == "4h":
-            own_state = "BULL" if last_c > float(e50[-1]) else "BEAR"
-        else:
-            # 1H veriden yalnızca tamamlanmış 4H mumlarını örnekle (look-ahead yok)
-            d4 = df_4h.set_index("ts").resample("4h", label="left", closed="left").agg({"close": "last"})
-            cnt = df_4h.set_index("ts")["close"].resample("4h", label="left", closed="left").count()
-            n_per_4h = max(int(pd.Timedelta("4h") // tf_delta), 1)
-            d4 = d4[cnt == n_per_4h].dropna()
-            if len(d4) >= cfg.regime_len + 1:
-                c4 = d4["close"].to_numpy(dtype=float)
-                e4 = ema(c4, cfg.regime_len)
-                own_state = "BULL" if (not math.isnan(e4[-1]) and c4[-1] > e4[-1]) else "BEAR"
-            else:
-                own_state = "BULL" if last_c > float(e50[-1]) else "BEAR"
+        own_state = _calc_own_4h()
         allow_long = own_state == "BULL"
         allow_short = own_state == "BEAR"
         reg_lbl = f"Bağımsız 4H EMA{cfg.regime_len}: {own_state}"
@@ -325,8 +335,9 @@ def evaluate_symbol(
     signals: list[SignalCard] = []
     watchlist: SignalCard | None = None
 
-    # 1) S1_BREAKOUT (Donchian + ATR genişleme + 4H Rejim)
-    if vol_exp:
+    # 1) S1_BREAKOUT (Donchian + ATR genişleme + Hacim kapısı + 4H Rejim)
+    vol_gate_ok = (cfg.min_vol_ratio <= 0.0) or (vol_ratio >= cfg.min_vol_ratio)
+    if vol_exp and vol_gate_ok:
         if allow_long and last_c > don_hi:
             why = (
                 f"{tf_lbl} {cfg.don_len}-bar zirve kırılımı ({don_hi:.6g} üstü kapanış) · {reg_lbl} · "
@@ -342,8 +353,8 @@ def evaluate_symbol(
             )
             signals.append(make_card("SHORT", "S1_BREAKOUT", don_lo, 0.0, why))
 
-    # 2) S3_FUNDING_SQUEEZE (Bonus tamamlayıcı Sniper uyarısı)
-    if avg_fund is not None and not math.isnan(e20[-1]):
+    # 2) S3_FUNDING_SQUEEZE (Yalnızca 4H'de kârlı; 1H v2.0'da enable_s3=False)
+    if cfg.enable_s3 and avg_fund is not None and not math.isnan(e20[-1]):
         if avg_fund <= -0.00015 and last_c > hi6 and last_c > float(e20[-1]):
             why = (
                 f"Negatif Funding Squeeze (son 3 dönem ort. {avg_fund*100:.4f}%) + {tf_lbl} 6-bar zirve & EMA20 üstü kapanış. "

@@ -263,12 +263,17 @@ class PaperLedger:
                 last_seen = pd.Timestamp(pos.last_bar_ts)
                 if last_seen.tzinfo is None:
                     last_seen = last_seen.tz_localize("UTC")
+                opened_dt = pd.Timestamp(pos.entry_ts)
+                if opened_dt.tzinfo is None:
+                    opened_dt = opened_dt.tz_localize("UTC")
+                risk_dist = abs(pos.entry_price - pos.initial_sl)
 
                 cur_sl = pos.current_sl
                 old_sl = pos.current_sl
                 peak = pos.peak
                 funding_paid = pos.funding_paid
                 stopped = False
+                exit_reason_override: str | None = None
                 exit_px_raw = cur_sl
                 exit_ts_str = pos.last_bar_ts
                 new_last_bar = pos.last_bar_ts
@@ -296,6 +301,7 @@ class PaperLedger:
                             break
                         peak = max(peak, float(h[i]))
                         cur_sl = max(cur_sl, peak - cfg.trail_mult * float(a[i]))
+                        cur_r = (float(c[i]) - pos.entry_price) / risk_dist if risk_dist > 0 else 0.0
                     else:
                         if o[i] >= cur_sl:
                             stopped, exit_px_raw, exit_ts_str = True, float(o[i]), new_last_bar
@@ -305,6 +311,17 @@ class PaperLedger:
                             break
                         peak = min(peak, float(l[i]))
                         cur_sl = min(cur_sl, peak + cfg.trail_mult * float(a[i]))
+                        cur_r = (pos.entry_price - float(c[i])) / risk_dist if risk_dist > 0 else 0.0
+
+                    # S1 v2.0 Ölü İşlem Kesici (Time-Stop): N bar sonra kâr < +0.5R ise slotu boşalt
+                    if cfg.time_stop_bars > 0:
+                        bars_held = int((bar_close - opened_dt) // tf_delta)
+                        if bars_held >= cfg.time_stop_bars and cur_r < 0.5:
+                            stopped = True
+                            exit_reason_override = "TIME_STOP"
+                            exit_px_raw = float(c[i])
+                            exit_ts_str = new_last_bar
+                            break
 
                 if stopped:
                     exit_fill = self._apply_slip(exit_px_raw, pos.side, opening=False)
@@ -315,7 +332,7 @@ class PaperLedger:
                     # Giriş komisyonu açılışta nakitten düşülmemişti, kapanışta toplam net nakde işlenir
                     net_pnl = gross - total_fees - funding_paid
                     net_r = (net_pnl / pos.risk_usd) if pos.risk_usd > 0 else 0.0
-                    reason = "TRAIL_WIN" if gross > 0 else "STOP_LOSS"
+                    reason = exit_reason_override or ("TRAIL_WIN" if gross > 0 else "STOP_LOSS")
 
                     cash_eq += net_pnl
                     cur = con.execute(
@@ -372,6 +389,8 @@ class PaperLedger:
                 regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,
                 equity=Decimal(str(max(cash_eq, 0.01))), risk_pct=cfg.risk_pct,
                 max_lev=cfg.max_lev, near_pct=cfg.near_pct,
+                min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
+                time_stop_bars=cfg.time_stop_bars,
             )
 
             for sig in signals:
