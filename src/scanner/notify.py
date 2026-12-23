@@ -38,7 +38,12 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
     base = pos.symbol.split("/", 1)[0].upper()
     tf_lbl = timeframe.upper()
     tv_int = "60" if timeframe == "1h" else "240"
-    setup_lbl = "Donchian Kırılım + ATR Genişleme" if pos.kind == "S1_BREAKOUT" else "Funding Squeeze + Momentum"
+    if pos.kind == "S1_BREAKOUT":
+        setup_lbl = "Donchian60 Kırılım + Dual 4H + Hacim≥1.2×"
+    elif pos.kind == "S2_MOMENTUM":
+        setup_lbl = "Momentum V-Dönüş (3.5× Hacim Patlaması)"
+    else:
+        setup_lbl = "Funding Squeeze + Momentum"
     stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0
     fund_line = f"\n• Funding: `{card.funding_rate:+.4f}%`" if (card and card.funding_rate is not None) else ""
     reg_line = card.regime_label if card else f"BTC 4H EMA50: {btc_regime}"
