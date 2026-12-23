@@ -156,3 +156,86 @@ def test_rc_hawk_telegram_cards_and_paper_dashboard(tmp_path: Path):
     html = out.read_text(encoding="utf-8")
     assert "lightweight-charts@5.0.8" in html
     assert "GÜNLÜK KONTROL PANOSU" in html
+
+
+def test_portfolio_total_risk_cap_and_be_frees_budget(tmp_path: Path):
+    """Toplam kalan risk tavanı (max_total_risk_pct) ve Trail SL BE üstüne geçince risk bütçesinin serbest kalması."""
+    db = tmp_path / "paper_risk_cap.db"
+    jl = tmp_path / "paper_risk_cap.jsonl"
+    # Kasa $100, işlem başı %5 risk, toplam kalan risk tavanı %10 (yani en fazla 2 riskli işlem sığar), slot tavanı 12
+    cfg = ScannerConfig(regime_mode="BTC_4H", equity=Decimal("100"), risk_pct=Decimal("5.0"), max_lev=Decimal("5"))
+    base = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(70)]
+    df_a = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [3000.0])
+    df_b = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [2500.0])
+    df_c = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [2000.0])
+    btc = _make_df([80000.0 + i * 100.0 for i in range(71)], spread=50.0)
+
+    s_a, _ = evaluate_symbol("SOL/USDT:USDT", df_a, btc, META, cfg)
+    s_b, _ = evaluate_symbol("ETH/USDT:USDT", df_b, btc, META, cfg)
+    s_c, _ = evaluate_symbol("ADA/USDT:USDT", df_c, btc, META, cfg)
+    sigs = sorted(s_a + s_b + s_c, key=lambda x: -x.vol_ratio)
+    frames = {"SOL/USDT:USDT": df_a, "ETH/USDT:USDT": df_b, "ADA/USDT:USDT": df_c}
+    metas = {k: META for k in frames}
+
+    led = PaperLedger(
+        db, jl, start_equity=100.0, max_concurrent=12,
+        max_total_risk_pct=10.0, max_total_notional_lev=50.0,
+    )
+    rep1 = led.process_cycle(cfg, sigs, frames, metas, {})
+    assert len(rep1.opened) == 2
+    assert {p.symbol for p in rep1.opened} == {"SOL/USDT:USDT", "ETH/USDT:USDT"}
+    events1 = [json.loads(line)["event"] for line in jl.read_text(encoding="utf-8").splitlines()]
+    assert "PAPER_SKIP_RISK_CAP" in events1
+
+    # SOL güçlü ralli yapar -> Chandelier Trail SL giriş fiyatının üstüne (BE+) çıkar -> kalan riski $0 olur
+    df_a_rally = _make_df(base + [112.0, 120.0, 130.0, 140.0], spread=0.3)
+    df_b_flat = _make_df(base + [112.0, 112.5, 112.3, 112.6], spread=0.3)
+    df_c_new = _make_df(base + [100.1, 100.2, 100.1, 112.0], spread=0.3, vol=[1000.0] * 73 + [2500.0])
+    btc2 = _make_df([80000.0 + i * 100.0 for i in range(74)], spread=50.0)
+    s_c2, _ = evaluate_symbol("ADA/USDT:USDT", df_c_new, btc2, META, cfg)
+    assert len(s_c2) == 1
+
+    rep2 = led.process_cycle(
+        cfg, s_c2,
+        {"SOL/USDT:USDT": df_a_rally, "ETH/USDT:USDT": df_b_flat, "ADA/USDT:USDT": df_c_new},
+        metas, {},
+    )
+    # SOL BE üstünde (0 risk) olduğu için toplam kalan risk %5'e düştü -> ADA (%5) artık açılabiliyor!
+    assert len(rep2.opened) == 1
+    assert rep2.opened[0].symbol == "ADA/USDT:USDT"
+    assert len(rep2.open_positions) == 3
+    sol_pos = [p for p in rep2.open_positions if p.symbol == "SOL/USDT:USDT"][0]
+    assert PaperLedger.remaining_risk_usd(sol_pos) == 0.0
+
+
+def test_portfolio_total_notional_lev_cap(tmp_path: Path):
+    """Toplam açık kontrat/kasa tavanı (max_total_notional_lev) yeni pozisyonu kontrat büyüklüğüne göre sınırlar."""
+    db = tmp_path / "paper_not_cap.db"
+    jl = tmp_path / "paper_not_cap.jsonl"
+    cfg = ScannerConfig(regime_mode="BTC_4H", equity=Decimal("100"), risk_pct=Decimal("2.0"), max_lev=Decimal("4"))
+    base = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(70)]
+    df_a = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [3000.0])
+    df_b = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [2500.0])
+    btc = _make_df([80000.0 + i * 100.0 for i in range(71)], spread=50.0)
+
+    s_a, _ = evaluate_symbol("SOL/USDT:USDT", df_a, btc, META, cfg)
+    s_b, _ = evaluate_symbol("ETH/USDT:USDT", df_b, btc, META, cfg)
+    sigs = sorted(s_a + s_b, key=lambda x: -x.vol_ratio)
+
+    # Risk tavanı bol (%50), ama toplam kontrat tavanı 0.8x ($80) -> 1 pozisyon (~$48) açılır, 2. (~$96 > $80) engellenir
+    led = PaperLedger(
+        db, jl, start_equity=100.0, max_concurrent=12,
+        max_total_risk_pct=50.0, max_total_notional_lev=0.8,
+    )
+    rep = led.process_cycle(
+        cfg, sigs,
+        {"SOL/USDT:USDT": df_a, "ETH/USDT:USDT": df_b},
+        {"SOL/USDT:USDT": META, "ETH/USDT:USDT": META},
+        {},
+    )
+    assert len(rep.opened) == 1
+    assert rep.opened[0].symbol == "SOL/USDT:USDT"
+    events = [json.loads(line)["event"] for line in jl.read_text(encoding="utf-8").splitlines()]
+    assert "PAPER_SKIP_NOTIONAL_CAP" in events
+    sc = led.scorecard()
+    assert sc["open_notional_lev"] <= 0.8
