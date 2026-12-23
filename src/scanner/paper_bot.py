@@ -99,9 +99,11 @@ class PaperLedger:
         db_path: Path,
         jsonl_path: Path,
         start_equity: float = 100.0,
-        max_concurrent: int = 6,
+        max_concurrent: int = 12,
         taker_fee: Decimal = DEFAULT_TAKER_FEE,
         slip_bps: Decimal = DEFAULT_SLIP_BPS,
+        max_total_risk_pct: float = 25.0,
+        max_total_notional_lev: float = 15.0,
     ):
         self.db_path = Path(db_path)
         self.jsonl_path = Path(jsonl_path)
@@ -110,7 +112,19 @@ class PaperLedger:
         self.max_concurrent = max_concurrent
         self.taker_fee = taker_fee
         self.slip_bps = slip_bps
+        self.max_total_risk_pct = max_total_risk_pct
+        self.max_total_notional_lev = max_total_notional_lev
         self._init_db(start_equity)
+
+    @staticmethod
+    def remaining_risk_usd(pos: PaperPos) -> float:
+        """Güncel SL'e göre kalan aşağı yönlü risk (USD). Trail SL girişi geçtiyse (BE+) 0 olur."""
+        raw = (
+            max(0.0, (pos.entry_price - pos.current_sl) * pos.qty)
+            if pos.side == "LONG"
+            else max(0.0, (pos.current_sl - pos.entry_price) * pos.qty)
+        )
+        return min(pos.risk_usd, raw) if pos.risk_usd > 0 else raw
 
     def _conn(self) -> sqlite3.Connection:
         con = sqlite3.connect(self.db_path)
@@ -378,9 +392,14 @@ class PaperLedger:
                             "symbol": pos.symbol, "side": pos.side, "old_sl": old_sl, "new_sl": new_sl, "cur_r": round(cur_r, 2),
                         })
 
-            # ── 2) YENİ SİNYALLERE OTOMATİK SANAL GİRİŞ (RankVOL sırasıyla) ──
+            # ── 2) YENİ SİNYALLERE OTOMATİK SANAL GİRİŞ (RankVOL + Portföy Risk/Kontrat Tavanı) ──
             cur_open = [PaperPos(**dict(r)) for r in con.execute("SELECT * FROM open_positions").fetchall()]
             open_syms = {p.symbol for p in cur_open}
+            open_rem_risk = sum(self.remaining_risk_usd(p) for p in cur_open)
+            open_notional = sum(p.notional for p in cur_open)
+            risk_cap_usd = cash_eq * (self.max_total_risk_pct / 100.0) if self.max_total_risk_pct > 0 else 0.0
+            notional_cap_usd = cash_eq * self.max_total_notional_lev if self.max_total_notional_lev > 0 else 0.0
+
             # Aynı bar kapanışında zaten kapanmış veya daha önce girilmiş sembolleri kontrol et
             dyn_cfg = ScannerConfig(
                 timeframe=cfg.timeframe,
@@ -390,7 +409,7 @@ class PaperLedger:
                 equity=Decimal(str(max(cash_eq, 0.01))), risk_pct=cfg.risk_pct,
                 max_lev=cfg.max_lev, near_pct=cfg.near_pct,
                 min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
-                time_stop_bars=cfg.time_stop_bars,
+                time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
             )
 
             for sig in signals:
@@ -409,8 +428,26 @@ class PaperLedger:
                 if not ok:
                     self._log_event("PAPER_SKIP_MIN", {"symbol": sig.symbol, "side": sig.side, "notional": float(not_d)})
                     continue
+                cand_risk = float(risk_d)
+                cand_notional = float(not_d)
+                if risk_cap_usd > 0 and (open_rem_risk + cand_risk) > risk_cap_usd + 1e-6:
+                    self._log_event("PAPER_SKIP_RISK_CAP", {
+                        "symbol": sig.symbol, "side": sig.side,
+                        "open_risk_usd": round(open_rem_risk, 4),
+                        "cand_risk_usd": round(cand_risk, 4),
+                        "cap_usd": round(risk_cap_usd, 4),
+                    })
+                    continue
+                if notional_cap_usd > 0 and (open_notional + cand_notional) > notional_cap_usd + 1e-6:
+                    self._log_event("PAPER_SKIP_NOTIONAL_CAP", {
+                        "symbol": sig.symbol, "side": sig.side,
+                        "open_notional_usd": round(open_notional, 4),
+                        "cand_notional_usd": round(cand_notional, 4),
+                        "cap_usd": round(notional_cap_usd, 4),
+                    })
+                    continue
                 taker = float((taker_fees or {}).get(sig.symbol, self.taker_fee))
-                entry_fee = float(not_d) * taker
+                entry_fee = cand_notional * taker
                 df = frames.get(sig.symbol)
                 init_peak = float(df["high"].iloc[-1]) if (df is not None and not df.empty and sig.side == "LONG") else (
                     float(df["low"].iloc[-1]) if (df is not None and not df.empty) else entry_fill
@@ -422,7 +459,7 @@ class PaperLedger:
                     (
                         sig.symbol, sig.side, sig.kind, sig.bar_close_ts,
                         round(entry_fill, 8), sig.initial_sl, sig.initial_sl,
-                        init_peak, float(qty_d), round(float(not_d), 4), round(float(risk_d), 4),
+                        init_peak, float(qty_d), round(cand_notional, 4), round(cand_risk, 4),
                         round(entry_fee, 4), sig.bar_close_ts, sig.breakout_level, sig.vol_ratio, sig.why_tr,
                     ),
                 )
@@ -430,12 +467,14 @@ class PaperLedger:
                     pos_id=int(cur.lastrowid), symbol=sig.symbol, side=sig.side, kind=sig.kind,
                     entry_ts=sig.bar_close_ts, entry_price=round(entry_fill, 8),
                     initial_sl=sig.initial_sl, current_sl=sig.initial_sl, peak=init_peak,
-                    qty=float(qty_d), notional=round(float(not_d), 4), risk_usd=round(float(risk_d), 4),
+                    qty=float(qty_d), notional=round(cand_notional, 4), risk_usd=round(cand_risk, 4),
                     entry_fee=round(entry_fee, 4), funding_paid=0.0, last_bar_ts=sig.bar_close_ts,
                     breakout_level=sig.breakout_level, vol_ratio=sig.vol_ratio, why_tr=sig.why_tr,
                 )
                 cur_open.append(new_pos)
                 open_syms.add(sig.symbol)
+                open_rem_risk += self.remaining_risk_usd(new_pos)
+                open_notional += new_pos.notional
                 opened.append(new_pos)
                 self._log_event("PAPER_ENTRY", asdict(new_pos))
 
@@ -502,6 +541,10 @@ class PaperLedger:
         start_eq = float(acc["start_equity"])
         mtm_eq = cash_eq + unreal
         ret_pct = ((mtm_eq / start_eq) - 1.0) * 100.0 if start_eq > 0 else 0.0
+        open_rem_risk = sum(self.remaining_risk_usd(p) for p in open_pos)
+        open_notional = sum(p.notional for p in open_pos)
+        open_risk_pct = (open_rem_risk / cash_eq * 100.0) if cash_eq > 0 else 0.0
+        open_notional_lev = (open_notional / cash_eq) if cash_eq > 0 else 0.0
 
         return {
             "start_equity": round(start_eq, 2),
@@ -511,6 +554,10 @@ class PaperLedger:
             "return_pct": round(ret_pct, 2),
             "max_dd_pct": round(float(acc["max_dd_pct"]), 2),
             "open_count": len(open_pos),
+            "open_risk_usd": round(open_rem_risk, 2),
+            "open_risk_pct": round(open_risk_pct, 1),
+            "open_notional_usd": round(open_notional, 2),
+            "open_notional_lev": round(open_notional_lev, 2),
             "closed_count": n,
             "win_count": len(wins),
             "loss_count": len(losses),

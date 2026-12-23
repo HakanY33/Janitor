@@ -511,7 +511,9 @@ def main() -> int:
     ap.add_argument("--paper", action="store_true", help="Otomatik sanal kasa (Paper Bot) modunu etkinleştir")
     ap.add_argument("--vst-demo", action="store_true", help="Paper işlemlerini BingX VST Sandbox Demo hesabına aynala (gerçek para yok)")
     ap.add_argument("--full-lev", action="store_true", help="VST Demo'da Çapraz (CROSS) + coinin BingX maks kaldıracını (FullX) kullan (risk $ sabit kalır)")
-    ap.add_argument("--max-pos", type=int, default=6, help="Paper modunda eşzamanlı maks açık pozisyon (varsayılan: 6)")
+    ap.add_argument("--max-pos", type=int, default=12, help="Paper modunda güvenlik amaçlı üst pozisyon tavanı (varsayılan: 12)")
+    ap.add_argument("--max-total-risk", type=float, default=25.0, help="Tüm açık işlemlerin toplam kalan SL risk tavanı (% kasa, varsayılan: 25; 0=sınırsız)")
+    ap.add_argument("--max-total-lev", type=float, default=15.0, help="Tüm açık işlemlerin toplam kontrat/kasa oran tavanı (×, varsayılan: 15; 0=sınırsız)")
     ap.add_argument("--paper-status", action="store_true", help="Otomatik Paper Bot güncel karnesini yazdır (ağa çıkmaz)")
     ap.add_argument("--paper-reset", action="store_true", help="Paper Bot veritabanını sıfırla (yeni kasa ile başla)")
     ap.add_argument("--tg-setup", metavar="BOT_TOKEN", help="Gerçek @BotFather tokeni ile Chat ID bulup .env dosyasına kaydet")
@@ -614,6 +616,7 @@ def main() -> int:
         closed = led.get_closed_trades(limit=10)
         print(f"=== JANITOR PAPER BOT KARNE ===")
         print(f"Kasa: ${sc['start_equity']} -> Nakit ${sc['cash_equity']:.2f} | Maks DD: %{sc['max_dd_pct']} | Net R: {sc['total_net_r']:+.2f}R")
+        print(f"Açık Portföy Yükü: Risk ${sc['open_risk_usd']:.2f} (%{sc['open_risk_pct']}) | Kontrat ${sc['open_notional_usd']:.2f} ({sc['open_notional_lev']:.2f}× kasa)")
         print(f"Kapalı: {sc['closed_count']} ({sc['win_count']}W/{sc['loss_count']}L · WR %{sc['win_rate_pct']} · PF {sc['profit_factor']}) | Ücret+Fund: -${sc['total_fees']+sc['total_funding']:.2f}")
         print(f"Açık Pozisyonlar ({len(opens)}):")
         for p in opens:
@@ -651,12 +654,20 @@ def main() -> int:
     )
     top_n = None if args.all else args.top
     paper_ledger = (
-        PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
+        PaperLedger(
+            PAPER_DB_FILE, PAPER_JSONL_FILE,
+            start_equity=float(args.equity), max_concurrent=args.max_pos,
+            max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
+        )
         if args.paper else None
     )
     vst_adapter = BingxVstDemoAdapter() if args.vst_demo else None
     if args.vst_demo and paper_ledger is None:
-        paper_ledger = PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
+        paper_ledger = PaperLedger(
+            PAPER_DB_FILE, PAPER_JSONL_FILE,
+            start_equity=float(args.equity), max_concurrent=args.max_pos,
+            max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
+        )
     ex = build_exchange()
 
     if args.once:

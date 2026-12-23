@@ -2,11 +2,15 @@
 
 Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
-**Son güncelleme:** 2026-12-21
+**Son güncelleme:** 2026-12-23
 
 ---
 
 ## Şu an
+
+**2026-12-23 — Portföy Risk & Toplam Kontrat Tavanı (`feat/portfolio-risk-cap`):**
+- **Sabit 4-Slot Yerine Dinamik Portföy Sigortası (`paper_bot.py`, `scanner.py`, `arena.py`):** `--max-total-risk` (`%25`, Trail SL girişi/BE'yi geçince pozisyon `\$0` kalan risk sayılır ve otomatik yeni bütçe açar) + `--max-total-lev` (`15×` toplam kontrat/kasa tavanı) eklendi; güvenlik üst tavanı `--max-pos 12` oldu. `scorecard()` artık `open_risk_usd`, `open_risk_pct`, `open_notional_usd` ve `open_notional_lev` metriklerini üretir.
+- **Testler:** `tests/test_paper_bot.py` (+2 yeni portföy risk/BE serbestleşme ve toplam kontrat tavanı testi) → **32/32 scanner/arena testi (toplam 568) geçiyor**.
 
 **2026-12-23 — `Janitor S1 v2.1` (`S2_MOMENTUM` V-Dönüş Motoru + `NCFX` Sentetik Fix, `feat/s1-v21-momentum-ncfx`):**
 - **H-V2.1 40-Coin Kanıtı:** Hawk v5'ten esinlenen `S2_MOMENTUM` (`vol ≥ 3.5× SMA20` + `body ≥ 1.5× ATR` + 20-bar kırılım + `BTC 1H EMA10`) tek başına Eğitim PF `1.56` / OOS PF **`2.09`** / Soğuk PF **`1.86`** (DD `%20–28`, 3/3 CI95 > 0) verdi. `S1 v2.0` ile birleşince Eğitim `\$511 → \$571`, Soğuk 20 `\$426 → \$516` (DD `%57.6 → %51.2`), OOS `+127.6 R` (PF `1.73`). `EMA200/100` reddedildi (`EMA50/50` daha iyi).
