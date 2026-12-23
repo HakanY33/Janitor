@@ -8,6 +8,11 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-23 — `Janitor S1 v2.1` (`S2_MOMENTUM` V-Dönüş Motoru + `NCFX` Sentetik Fix, `feat/s1-v21-momentum-ncfx`):**
+- **H-V2.1 40-Coin Kanıtı:** Hawk v5'ten esinlenen `S2_MOMENTUM` (`vol ≥ 3.5× SMA20` + `body ≥ 1.5× ATR` + 20-bar kırılım + `BTC 1H EMA10`) tek başına Eğitim PF `1.56` / OOS PF **`2.09`** / Soğuk PF **`1.86`** (DD `%20–28`, 3/3 CI95 > 0) verdi. `S1 v2.0` ile birleşince Eğitim `\$511 → \$571`, Soğuk 20 `\$426 → \$516` (DD `%57.6 → %51.2`), OOS `+127.6 R` (PF `1.73`). `EMA200/100` reddedildi (`EMA50/50` daha iyi).
+- **Kod & Fix (`s1_donchian.py`, `paper_bot.py`, `notify.py`, `scanner.py`, `arena.py`):** `S2_MOMENTUM` eklendi (1H'de varsayılan açık); `is_tradfi_synthetic()` artık `NCFXUSD2CHF` dahil tüm BingX sentetik Forex/Hisse kontratlarını engelliyor.
+- **Testler:** +1 yeni `S2_MOMENTUM` testi + `NCFX` kontrolü → **30/30 scanner/arena testi (toplam 566) geçiyor**.
+
 **2026-12-22 — `Janitor S1 v2.0` Yükseltmesi (`DUAL_4H` + `Vol≥1.2×` + `24h Time-Stop` + `S3` 1H Kapalı + Arena MTM Fix, `feat/s1-v2-upgrade`):**
 - **H-IMP 40-Coin Kanıtı:** `DUAL_4H (BTC_4H + OWN_4H)` + `vol >= 1.2× SMA20` + `24h Time-Stop (< +0.5R)` kombinasyonu OOS WR'yi `%36.7 → %43.1`, OOS PF'yi `1.58 → 1.75` (6 bps'te `1.65`), OOS DD'yi `%48.2 → %32.9` yaptı ve Soğuk 20 altcoin kasasını `\$253 → \$426` (`6 bps`: `\$155 → \$297`) sıçrattı. `S3` 1H'de Soğuk 20 PF `0.66` çıktığı için 1H'de kapatıldı (4H'de açık). `PDH/PDL 15m` (`-2.984 R`), sabit TP `4–6R`, `Step-Trail` ve `LowVol MR` elendi.
 - **Kod (`s1_donchian.py`, `paper_bot.py`, `vst_adapter.py`, `scanner.py`, `arena.py`):** `DUAL_4H` rejimi, `min_vol_ratio=1.2`, `enable_s3=False` (1H), `time_stop_bars=24` (+ VST `close_position_market` aynalama) ve Arena üst kartında gerçek MTM açık PnL hesabı eklendi.

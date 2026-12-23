@@ -189,6 +189,8 @@ def test_tradfi_synthetic_filter():
 
     assert is_tradfi_synthetic("NCCOGOLD2USD/USDT:USDT") is True
     assert is_tradfi_synthetic("NCSKANTHROPIC2USD/USDT:USDT") is True
+    assert is_tradfi_synthetic("NCFXUSD2CHF/USDT:USDT") is True
+    assert is_tradfi_synthetic("NCFXEUR2USD/USDT:USDT") is True
     assert is_tradfi_synthetic("BTC/USDT:USDT") is False
     assert is_tradfi_synthetic("SOL/USDT:USDT") is False
 
@@ -287,5 +289,29 @@ def test_s1_v2_dual_4h_vol_gate_and_disable_s3():
     # BTC BEAR conflicts with OWN_4H BULL -> DUAL_4H blocks LONG
     sigs_conflict, _ = evaluate_symbol("SOL/USDT:USDT", df_hi_vol, btc_bear, META_STD, cfg_v2)
     assert sigs_conflict == []
+
+
+def test_s2_momentum_v_reversal_bypasses_stale_4h_bear_with_btc_1h_bull():
+    # Downtrending coin (4H BEAR) suddenly explodes upward on 4.5x volume + huge green body
+    closes = [120.0 - i * 0.1 for i in range(210)] + [104.0]
+    vols = [1000.0] * 210 + [4500.0]
+    df_1h = _make_1h_df(closes, spread=0.15, vol=vols)
+    btc_4h_bear = _make_4h_df([90000.0 - i * 80.0 for i in range(80)], spread=50.0)
+    btc_1h_bull = _make_1h_df([45000.0 + i * 100.0 for i in range(30)], spread=20.0)
+    btc_1h_bear = _make_1h_df([48000.0 - i * 100.0 for i in range(30)], spread=20.0)
+
+    cfg_v21 = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24, enable_momentum=True,
+    )
+    # BTC 1H BULL -> triggers S2_MOMENTUM LONG even though 4H is BEAR!
+    sigs, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_v21, btc_1h=btc_1h_bull)
+    assert len(sigs) == 1
+    assert sigs[0].kind == "S2_MOMENTUM"
+    assert sigs[0].side == "LONG"
+
+    # BTC 1H BEAR -> blocks S2_MOMENTUM LONG
+    sigs_blk, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_v21, btc_1h=btc_1h_bear)
+    assert sigs_blk == []
 
 

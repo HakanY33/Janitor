@@ -93,9 +93,9 @@ def extract_meta(market: dict) -> MarketMeta:
 
 
 def is_tradfi_synthetic(symbol: str) -> bool:
-    """BingX sentetik hisse/emtia/endeks/forex kontratlarını (NC*2USD) ayıklar."""
+    """BingX sentetik hisse/emtia/endeks/forex kontratlarını (NCFX*, NCSK*, NCCO*, NCSI*, NC*2*) ayıklar."""
     base = symbol.split("/", 1)[0].upper()
-    return base.startswith("NC") and base.endswith("2USD")
+    return base.startswith(("NCFX", "NCSK", "NCCO", "NCSI")) or (base.startswith("NC") and "2" in base)
 
 
 def _retry_api(fn, *args, retries: int = 5, **kwargs):
@@ -247,8 +247,9 @@ def run_scan(
     taker_fees: dict[str, Decimal] = {}
     errors: list[str] = []
 
-    # 1) Önce BTC 4H rejim verisini ve toplu anlık funding oranlarını çek
+    # 1) Önce BTC 4H rejim + BTC 1H kısa vade momentum verisini ve toplu anlık funding oranlarını çek
     btc_4h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="4h", limit=180)
+    btc_1h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="1h", limit=60) if cfg.enable_momentum else None
     if cfg.timeframe == "4h":
         frames["BTC/USDT:USDT"] = btc_4h
     btc_regime, btc_close, btc_ema = compute_btc_regime(btc_4h, cfg.regime_len)
@@ -272,7 +273,7 @@ def run_scan(
             if sym not in symbols:
                 continue
             fund = fetch_recent_funding(ex, sym, batch_rate=batch_funding.get(sym))
-            sigs, near = evaluate_symbol(sym, df, btc_4h, meta, cfg, funding_rates=fund)
+            sigs, near = evaluate_symbol(sym, df, btc_4h, meta, cfg, funding_rates=fund, btc_1h=btc_1h)
             signals.extend(sigs)
             if near is not None:
                 watchlist.append(near)
@@ -281,8 +282,8 @@ def run_scan(
         if idx % 20 == 0:
             print(f"  ... {idx}/{len(all_needed)} tarandı ({len(signals)} sinyal, {len(watchlist)} pusuda)", flush=True)
 
-    # RankVOL önceliği: en yüksek hacim sıçramalı kırılımlar en üste!
-    signals.sort(key=lambda s: (0 if s.kind == "S1_BREAKOUT" else 1, -s.vol_ratio))
+    # RankVOL önceliği: S1 ve S2 Momentum eşit öncelikli, en yüksek hacim sıçraması en üste!
+    signals.sort(key=lambda s: (0 if s.kind in ("S1_BREAKOUT", "S2_MOMENTUM") else 1, -s.vol_ratio))
     watchlist.sort(key=lambda w: (w.dist_to_breakout_pct, -w.vol_ratio))
 
     # 3) Açık pozisyonların Chandelier Trail SL güncellemelerini hesapla
@@ -633,6 +634,7 @@ def main() -> int:
     min_vol_ratio = args.min_vol_ratio if args.min_vol_ratio is not None else (1.2 if args.tf == "1h" else 0.0)
     time_stop_bars = args.time_stop if args.time_stop is not None else (24 if args.tf == "1h" else 0)
     enable_s3 = True if (args.tf == "4h" or args.enable_s3) else False
+    enable_momentum = True if args.tf == "1h" else False
     cfg = ScannerConfig(
         timeframe=args.tf,
         don_len=don_len,
@@ -645,6 +647,7 @@ def main() -> int:
         min_vol_ratio=min_vol_ratio,
         enable_s3=enable_s3,
         time_stop_bars=time_stop_bars,
+        enable_momentum=enable_momentum,
     )
     top_n = None if args.all else args.top
     paper_ledger = (

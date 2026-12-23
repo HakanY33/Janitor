@@ -67,3 +67,8 @@
     - ✅ **`S3` 1H vs 4H denetimi:** `S3` 1H'de Soğuk 20 PF **`0.66` (`-17.3 R`)** çıkıp dünkü 3 canlı `S3` kaybını doğruladı → 1H'de kapatıldı (4H'de PF `1.91–3.56` ile açık kalır).
     - ❌ **Reddedilenler:** Umut abi'nin `PDH/PDL Sweep 15m` (`\$100 → \$0` 3 kümede, `-2.984 R`), sabit TP `4R/5R/6R`, `Step-Trail`, `TP1 1.5R+BE`, `LowVol BB+RSI 1H`.
   - **Kod & Pano:** `S1 v2.0` canlı koda ve VST `TIME_STOP` piyasa kapanışına işlendi; Arena üst kartındaki MTM açık PnL eksikliği düzeltildi; Umut abi / Claude 5.6 bağımsız denetimi için `logs/janitor_s1_v2_ozet.md` + `logs/janitor_s1_v2.pine` üretildi.
+- **2026-12-23 (6 — `Janitor S1 v2.1`: Hawk v5 Fikirleri Testi + `S2_MOMENTUM` + `NCFX` Fix):**
+  - **40-coin test sonucu (`H-V2.1`):**
+    - ✅ **`S2_MOMENTUM` V-Dönüş (`vol ≥ 3.5× SMA20`, `body ≥ 1.5× ATR`, üst/alt `%25` kapanış, 20-bar kırılım, `BTC 1H EMA10` uyumlu):** Tek başına 3 kümede **PF `1.56` / `2.09` / `1.86`**, WR `%40–46`, DD `%20–28`, 3/3 CI95 > 0! `S1 v2.0` ile birleşince (`S1 v2.1`): Eğitim `\$511 → \$571`, Soğuk 20 `\$426 → \$516`, Soğuk DD `%57.6 → %51.2`, OOS `+127.6 R` (PF `1.73`)!
+    - ❌ **Elendi:** Hawk v5'in `BTC 4H EMA200 + Coin 4H EMA100`'ü bizim `EMA50/50`'nin altında kaldı (`\$264` vs `\$511`); `BTC 1H` filtresi `S1`'de getiriyi hafif düşürdü (yalnızca `S2_MOMENTUM`'da kullanılıyor).
+  - **Bug Fix:** BingX sentetik Forex kontratı `NCFXUSD2CHF` sızıntısı yakalandı → `is_tradfi_synthetic()` tüm `NCFX/NCSK/NCCO/NCSI` ve `NC*2*` sentetiklerini bloklayacak şekilde sıkılaştırıldı.

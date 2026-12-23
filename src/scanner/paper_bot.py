@@ -394,7 +394,7 @@ class PaperLedger:
             )
 
             for sig in signals:
-                if sig.kind not in ("S1_BREAKOUT", "S3_FUNDING_SQUEEZE"):
+                if sig.kind not in ("S1_BREAKOUT", "S2_MOMENTUM", "S3_FUNDING_SQUEEZE"):
                     continue
                 if len(cur_open) >= self.max_concurrent:
                     self._log_event("PAPER_SKIP_CAP", {"symbol": sig.symbol, "side": sig.side, "cap": self.max_concurrent})

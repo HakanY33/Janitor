@@ -45,6 +45,9 @@ class ScannerConfig:
     min_vol_ratio: float = 0.0   # S1 kırılımı için minimum hacim / SMA(20) eşiği (v2.0 1H: 1.2)
     enable_s3: bool = True       # S3 Funding Squeeze (4H'de kârlı; 1H v2.0'da kapalı)
     time_stop_bars: int = 0      # Ölü işlem kesici: N bar sonra kâr < +0.5R ise kapat (1H v2.0: 24)
+    enable_momentum: bool = False  # S2 Momentum V-Dönüş (1H v2.1: 3.5x hacim + 1.5xATR gövde + BTC 1H EMA10)
+    mom_vol_mult: float = 3.5
+    mom_body_atr: float = 1.5
 
 
 @dataclass
@@ -191,6 +194,17 @@ def compute_btc_regime(btc_4h: pd.DataFrame, regime_len: int = 50) -> tuple[str,
     return ("BULL" if last_c > last_e else "BEAR"), last_c, last_e
 
 
+def compute_btc_1h_momentum(btc_1h: pd.DataFrame | None, ema_len: int = 10) -> str:
+    """Kapanmış son 1H BTC mumuna göre kısa vade momentum yönü: 'BULL' | 'BEAR' | 'UNKNOWN'."""
+    if btc_1h is None or len(btc_1h) < ema_len + 2:
+        return "UNKNOWN"
+    c = btc_1h["close"].to_numpy(dtype=float)
+    e = ema(c, ema_len)
+    if math.isnan(e[-1]):
+        return "UNKNOWN"
+    return "BULL" if c[-1] > e[-1] else "BEAR"
+
+
 def _own_1d_regime(df_4h: pd.DataFrame, regime_len: int = 50) -> str:
     """Kapanmış 4H mumlarından yalnızca tamamlanmış 1D mumları örnekleyerek rejim."""
     if len(df_4h) < 6 * (regime_len + 2):
@@ -216,6 +230,7 @@ def evaluate_symbol(
     meta: MarketMeta,
     cfg: ScannerConfig,
     funding_rates: list[float] | None = None,
+    btc_1h: pd.DataFrame | None = None,
 ) -> tuple[list[SignalCard], SignalCard | None]:
     """Tek bir sembolün **kapanmış son 4H mumunu** değerlendirir.
 
@@ -353,7 +368,35 @@ def evaluate_symbol(
             )
             signals.append(make_card("SHORT", "S1_BREAKOUT", don_lo, 0.0, why))
 
-    # 2) S3_FUNDING_SQUEEZE (Yalnızca 4H'de kârlı; 1H v2.0'da enable_s3=False)
+    # 2) S2_MOMENTUM (Hacim Patlaması V-Dönüş — 4H EMA geride kalsa bile güçlü dönüşü yakalar!)
+    if cfg.enable_momentum and (not signals) and vol_exp and vol_ratio >= cfg.mom_vol_mult and len(c) >= 22:
+        last_o = float(o[-1])
+        last_h = float(h[-1])
+        last_l = float(l[-1])
+        body = abs(last_c - last_o)
+        rng = max(last_h - last_l, 1e-12)
+        hi20 = float(np.max(h[-21:-1]))
+        lo20 = float(np.min(l[-21:-1]))
+        b1_dir = compute_btc_1h_momentum(btc_1h, ema_len=10)
+        if body >= cfg.mom_body_atr * last_a:
+            close_top = (last_h - last_c) <= 0.25 * rng
+            close_bot = (last_c - last_l) <= 0.25 * rng
+            if last_c > last_o and close_top and last_c > hi20 and (b1_dir in ("BULL", "UNKNOWN")):
+                why = (
+                    f"{tf_lbl} Momentum V-Dönüş: {vol_ratio:.2f}× hacim patlaması + {body/last_a:.1f}×ATR gövde + "
+                    f"20-bar zirve kırılımı ({hi20:.6g}) · BTC 1H EMA10: {b1_dir}. "
+                    f"İlk SL −{cfg.init_mult}×ATR; {cfg.trail_mult}×ATR Chandelier Trail + 24s Time-Stop."
+                )
+                signals.append(make_card("LONG", "S2_MOMENTUM", hi20, 0.0, why))
+            elif last_c < last_o and close_bot and last_c < lo20 and (b1_dir in ("BEAR", "UNKNOWN")):
+                why = (
+                    f"{tf_lbl} Momentum V-Dönüş: {vol_ratio:.2f}× hacim patlaması + {body/last_a:.1f}×ATR gövde + "
+                    f"20-bar dip kırılımı ({lo20:.6g}) · BTC 1H EMA10: {b1_dir}. "
+                    f"İlk SL +{cfg.init_mult}×ATR; {cfg.trail_mult}×ATR Chandelier Trail + 24s Time-Stop."
+                )
+                signals.append(make_card("SHORT", "S2_MOMENTUM", lo20, 0.0, why))
+
+    # 3) S3_FUNDING_SQUEEZE (Yalnızca 4H'de kârlı; 1H v2.0'da enable_s3=False)
     if cfg.enable_s3 and avg_fund is not None and not math.isnan(e20[-1]):
         if avg_fund <= -0.00015 and last_c > hi6 and last_c > float(e20[-1]):
             why = (

@@ -267,6 +267,7 @@ def main() -> int:
         timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
         equity=args.equity, risk_pct=args.risk, max_lev=args.max_lev,
         min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24,
+        enable_momentum=True,
     )
     jan_ledger = PaperLedger(PAPER_DB_FILE, PAPER_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
     hawk_ledger = HawkLedger(HAWK_DB_FILE, HAWK_JSONL_FILE, start_equity=float(args.equity), max_concurrent=args.max_pos)
