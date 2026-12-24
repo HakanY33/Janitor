@@ -147,6 +147,7 @@ def test_rc_hawk_telegram_cards_and_paper_dashboard(tmp_path: Path):
     rep_ex = led.process_cycle(cfg, [], {"SUI/USDT:USDT": df_stop}, {"SUI/USDT:USDT": META}, {})
     exit_msg = format_paper_exit_card(rep_ex.closed[0], led.scorecard())
     assert "KAPANDI" in exit_msg
+    assert "STOP_LOSS" not in exit_msg and "STOP LOSS" in exit_msg  # Telegram Markdown tek '_' kırılmasın!
 
     out = write_paper_dashboard(
         tmp_path / "paper_dash.html", cfg, 80, "BULL", 87000.0,
