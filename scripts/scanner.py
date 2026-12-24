@@ -29,6 +29,13 @@ from pathlib import Path
 import ccxt
 import pandas as pd
 
+from src.scanner.copilot import (
+    evaluate_manual_position,
+    format_manual_advice_card,
+    load_copilot_state,
+    save_copilot_state,
+    should_notify_manual,
+)
 from src.scanner.html_board import write_live_board, write_paper_dashboard
 from src.scanner.notify import (
     format_daily_scorecard,
@@ -59,6 +66,7 @@ PAPER_DB_FILE = SCANNER_DIR / "paper_bot.db"
 PAPER_JSONL_FILE = SCANNER_DIR / "paper_trades.jsonl"
 LAST_SCAN_FILE = SCANNER_DIR / "last_scan.json"
 VST_STATUS_FILE = SCANNER_DIR / "vst_status.json"
+COPILOT_STATE_FILE = SCANNER_DIR / "copilot_state.json"
 OHLCV_LIMIT = 620  # 1H'de ~154 tam 4H mumu (>3x EMA50 + ADX14 hafızası); tek BingX REST çağrısı (v3.0)
 
 
@@ -375,6 +383,7 @@ def run_scan(
         paper_summary = {"score": score, "opened": len(rep.opened), "closed": len(rep.closed), "board": str(paper_board)}
 
         # Opsiyonel BingX VST Demo (Sandbox-Only) aynalama
+        vst_snap: dict | None = None
         if vst_adapter is not None:
             try:
                 vst_bal = vst_adapter.fetch_vst_balance()
@@ -430,8 +439,58 @@ def run_scan(
                                 print(f"  [VST~] DEMO SL SENKRONİZE EDİLDİ: {p.symbol} {p.side} -> {sl_px}", flush=True)
                 snap = vst_adapter.fetch_live_snapshot()
                 snap["ts"] = datetime.now(timezone.utc).isoformat()
+                vst_snap = snap
                 SCANNER_DIR.mkdir(parents=True, exist_ok=True)
                 VST_STATUS_FILE.write_text(json.dumps(snap, indent=2, ensure_ascii=False), encoding="utf-8")
+
+                # Salt-Okuma Manuel Pozisyon Danışmanı (Copilot): Bot dışında açılmış VST işlemlerini analiz et
+                bot_syms = {p.symbol for p in rep.open_positions}
+                cop_state = load_copilot_state(COPILOT_STATE_FILE)
+                active_manual_syms: set[str] = set()
+                for vp in snap.get("positions") or []:
+                    msym = vp.get("symbol") or ""
+                    if not msym or msym in bot_syms:
+                        continue
+                    active_manual_syms.add(msym)
+                    mdf = frames.get(msym)
+                    if mdf is None or mdf.empty:
+                        try:
+                            mdf = fetch_closed_ohlcv(ex, msym, timeframe="1h", limit=OHLCV_LIMIT)
+                        except ccxt.BaseError:
+                            continue
+                    mtick = metas[msym].tick if msym in metas else (
+                        extract_meta(ex.markets[msym]).tick if msym in ex.markets else Decimal("0")
+                    )
+                    sl_list = vp.get("sl_orders") or []
+                    ex_sl = float(sl_list[0]) if sl_list else None
+                    adv = evaluate_manual_position(
+                        symbol=msym,
+                        side=str(vp.get("side") or "LONG"),
+                        entry_price=float(vp.get("entry_price") or 0.0),
+                        notional=float(vp.get("notional") or 0.0),
+                        unrealized_pnl=float(vp.get("unrealized_pnl") or 0.0),
+                        exchange_sl=ex_sl,
+                        df_1h=mdf,
+                        btc_4h=btc_4h,
+                        tick=mtick,
+                        regime_len=cfg.regime_len,
+                        atr_len=cfg.atr_len,
+                    )
+                    if adv is None:
+                        continue
+                    print(
+                        f"  [DANIŞMAN] Manuel {adv.symbol} {adv.side} -> {adv.verdict} | "
+                        f"SL öneri={adv.suggested_sl} TP1={adv.tp1_ref} TP2={adv.tp2_ref}",
+                        flush=True,
+                    )
+                    if notify_tg and should_notify_manual(adv, cop_state):
+                        ok, info = send_telegram(format_manual_advice_card(adv))
+                        print(f"  [BİLDİR] Danışman ({adv.symbol}): {info}", flush=True)
+                        if ok:
+                            cop_state[msym] = {"side": adv.side, "verdict": adv.verdict, "suggested_sl": adv.suggested_sl}
+                # Kapanan manuel işlemleri durum dosyasından temizle
+                cop_state = {k: v for k, v in cop_state.items() if k in active_manual_syms}
+                save_copilot_state(COPILOT_STATE_FILE, cop_state)
             except Exception as exc:
                 print(f"[VST-HATA] Demo senkronizasyon hatası (Paper devam eder): {exc}", flush=True)
 
@@ -440,11 +499,11 @@ def run_scan(
                 ok, info = send_telegram(format_paper_entry_card(p, sig_by_sym.get(p.symbol), btc_regime, timeframe=cfg.timeframe))
                 print(f"[BİLDİR] Paper Giriş ({p.symbol}): {info}", flush=True)
             for ct in rep.closed:
-                ok, info = send_telegram(format_paper_exit_card(ct, score, timeframe=cfg.timeframe))
+                ok, info = send_telegram(format_paper_exit_card(ct, score, timeframe=cfg.timeframe, vst_snapshot=vst_snap))
                 print(f"[BİLDİR] Paper Çıkış ({ct.symbol}): {info}", flush=True)
             # 00:00 UTC döngüsünde günlük karne gönder
             if datetime.now(timezone.utc).hour == 0:
-                ok, info = send_telegram(format_daily_scorecard(score, btc_regime, btc_close, rep.open_positions))
+                ok, info = send_telegram(format_daily_scorecard(score, btc_regime, btc_close, rep.open_positions, vst_snapshot=vst_snap))
                 print(f"[BİLDİR] Günlük Karne: {info}", flush=True)
 
     summary = {
