@@ -104,6 +104,7 @@ class PaperLedger:
         slip_bps: Decimal = DEFAULT_SLIP_BPS,
         max_total_risk_pct: float = 25.0,
         max_total_notional_lev: float = 15.0,
+        max_same_dir: int = 0,
     ):
         self.db_path = Path(db_path)
         self.jsonl_path = Path(jsonl_path)
@@ -114,6 +115,7 @@ class PaperLedger:
         self.slip_bps = slip_bps
         self.max_total_risk_pct = max_total_risk_pct
         self.max_total_notional_lev = max_total_notional_lev
+        self.max_same_dir = max_same_dir
         self._init_db(start_equity)
 
     @staticmethod
@@ -314,7 +316,8 @@ class PaperLedger:
                             stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
                             break
                         peak = max(peak, float(h[i]))
-                        cur_sl = max(cur_sl, peak - cfg.trail_mult * float(a[i]))
+                        cand_sl = max(cur_sl, peak - cfg.trail_mult * float(a[i]))
+                        cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
                         cur_r = (float(c[i]) - pos.entry_price) / risk_dist if risk_dist > 0 else 0.0
                     else:
                         if o[i] >= cur_sl:
@@ -324,7 +327,8 @@ class PaperLedger:
                             stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
                             break
                         peak = min(peak, float(l[i]))
-                        cur_sl = min(cur_sl, peak + cfg.trail_mult * float(a[i]))
+                        cand_sl = min(cur_sl, peak + cfg.trail_mult * float(a[i]))
+                        cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
                         cur_r = (pos.entry_price - float(c[i])) / risk_dist if risk_dist > 0 else 0.0
 
                     # S1 v2.0 Ölü İşlem Kesici (Time-Stop): N bar sonra kâr < +0.5R ise slotu boşalt
@@ -410,6 +414,7 @@ class PaperLedger:
                 max_lev=cfg.max_lev, near_pct=cfg.near_pct,
                 min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
                 time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
+                min_own_adx4=cfg.min_own_adx4, max_ext_atr=cfg.max_ext_atr, min_stop_pct=cfg.min_stop_pct,
             )
 
             for sig in signals:
@@ -420,6 +425,16 @@ class PaperLedger:
                     break
                 if sig.symbol in open_syms:
                     continue
+                if self.max_same_dir > 0:
+                    risky_same_dir = sum(
+                        1 for p in cur_open if p.side == sig.side and self.remaining_risk_usd(p) > 1e-9
+                    )
+                    if risky_same_dir >= self.max_same_dir:
+                        self._log_event("PAPER_SKIP_SAME_DIR_CAP", {
+                            "symbol": sig.symbol, "side": sig.side,
+                            "risky_same_dir": risky_same_dir, "cap": self.max_same_dir,
+                        })
+                        continue
                 meta = metas.get(sig.symbol)
                 if meta is None:
                     continue
@@ -545,6 +560,8 @@ class PaperLedger:
         open_notional = sum(p.notional for p in open_pos)
         open_risk_pct = (open_rem_risk / cash_eq * 100.0) if cash_eq > 0 else 0.0
         open_notional_lev = (open_notional / cash_eq) if cash_eq > 0 else 0.0
+        open_long_risky = sum(1 for p in open_pos if p.side == "LONG" and self.remaining_risk_usd(p) > 1e-9)
+        open_short_risky = sum(1 for p in open_pos if p.side == "SHORT" and self.remaining_risk_usd(p) > 1e-9)
 
         return {
             "start_equity": round(start_eq, 2),
@@ -554,6 +571,8 @@ class PaperLedger:
             "return_pct": round(ret_pct, 2),
             "max_dd_pct": round(float(acc["max_dd_pct"]), 2),
             "open_count": len(open_pos),
+            "open_long_risky": open_long_risky,
+            "open_short_risky": open_short_risky,
             "open_risk_usd": round(open_rem_risk, 2),
             "open_risk_pct": round(open_risk_pct, 1),
             "open_notional_usd": round(open_notional, 2),

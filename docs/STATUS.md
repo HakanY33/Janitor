@@ -8,6 +8,12 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-24 — `Janitor v3.0` Çoklu Model Sentezi (`feat/janitor-v3`):**
+- **Sentez Kanıtı (`docs/model_reviews/gemini_round1_review.md`, `gemini_carbon_review.md`, `opus55_round2_results.json`):** `Opus 5.5` (Fresh40 Q4-2026 holdout) ve `Gemini Carbon` (5 kod hatası + 4-küme ADX/noChase/Kelly çalışması) bulguları birleştirilip final 6-aday showdown (`v3_showdown.py`) ile plato merkezi seçildi.
+- **5 Hata Düzeltmesi:** `OHLCV_LIMIT 220 → 620` (`OWN_4H EMA50` gerçek 154-bar hafızası) + `_calc_own_4h` fail-closed `"UNKNOWN"`; `S2_MOMENTUM` fail-closed `BTC 1H`; VST tam kapanış uzlaştırması (Last-Price vs Mark-Price yetim pozisyon koruması); `paper_bot.py` bar-içi tick yuvarlaması; `eval_lab.py` gerçek giriş-anı olay sıralı özsermaye muhasebesi.
+- **`Janitor v3.0` Motor & Kelly Portföy Kalkanı:** `Own 4H ADX(14) >= 24.0` + `max_ext_atr <= 1.25` + `min_stop_pct >= 1.0%` + `max_same_dir = 3` (BE+ kazananlar hariç) + `max_total_risk = %8` (`10 VST`: `--risk 2.0`, `6 bps` `OO20 PF 1.66`, `Cd20 \$450.5`, `Fr40` zararı `-%87` azaldı, DD `%84–95 → %35–42`).
+- **Testler:** `tests/test_scanner.py` (+1 v3.0 ADX/NoChase/MinStop/fail-closed) & `tests/test_paper_bot.py` (+1 `max_same_dir` & BE+ slot serbestleşmesi) → **37/37 scanner/arena/lab testi (toplam 573) geçiyor**.
+
 **2026-12-24 — Çoklu Model Kantitatif Denetim Laboratuvarı (`feat/multi-model-quant-lab`):**
 - **Resmi Hakem & Dosya (`scripts/eval_lab.py`, `docs/MULTI_MODEL_AUDIT.md`, `docs/model_reviews/`):** Opus 5.5, GPT, Gemini vb. farklı modellerin üretim koduna dokunmadan aynı 40-coin × 3-küme × 2bp/6bp + 5 Terfi Kapısı standardında bağımsız inceleme ve deney raporu yazabilmesi için ortak laboratuvar kuruldu (`baseline_v21.json`, `TEMPLATE.md`, `gemini_round1_review.md`).
 - **1. Tur Kanıtı:** RC Hawk 1.9 tarzı `TP1 %50 + BE` (`B4`) 3/3 kümede elendi (`Cd20` `\$2,894 → \$1,404`). Canlı Arena'da portföy risk tavanı ile VST `9.80 VST`'ye (`7/8` açık kârda, `ZIL` `+2.58R` kilitli) toparlandı; `XAUT` dar-stop komisyon yükü (`%11.7`) ve aynı-yön DD kırıcı (`Kulvar D`) `v3.0` öncelikleri olarak belirlendi.

@@ -59,7 +59,7 @@ PAPER_DB_FILE = SCANNER_DIR / "paper_bot.db"
 PAPER_JSONL_FILE = SCANNER_DIR / "paper_trades.jsonl"
 LAST_SCAN_FILE = SCANNER_DIR / "last_scan.json"
 VST_STATUS_FILE = SCANNER_DIR / "vst_status.json"
-OHLCV_LIMIT = 220  # 1H veya 4H için Donchian60 + ATR14 + SMA50 + 4H resample'a fazlasıyla yeterli
+OHLCV_LIMIT = 620  # 1H'de ~154 tam 4H mumu (>3x EMA50 + ADX14 hafızası); tek BingX REST çağrısı (v3.0)
 
 
 def build_exchange() -> ccxt.Exchange:
@@ -387,6 +387,9 @@ def run_scan(
                     regime_mode=cfg.regime_mode, regime_len=cfg.regime_len,
                     equity=vst_bal if vst_bal > 0 else cfg.equity,
                     risk_pct=cfg.risk_pct, max_lev=cfg.max_lev, near_pct=cfg.near_pct,
+                    min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
+                    time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
+                    min_own_adx4=cfg.min_own_adx4, max_ext_atr=cfg.max_ext_atr, min_stop_pct=cfg.min_stop_pct,
                 )
                 for p in rep.opened:
                     if p.symbol in vst_open:
@@ -405,14 +408,14 @@ def run_scan(
                             )
                         else:
                             print(f"  [VST!] {p.symbol} min emir/bakiye sınırı nedeniyle VST'de atlandı", flush=True)
-                # TIME_STOP ile kapanan Paper pozisyonlarını VST Demo'da da piyasa emriyle kapat
+                # Paper'da kapanan (TIME_STOP veya Last-Price vs Mark-Price farkıyla VST'de açık kalan) pozisyonları kapat
                 for ct in rep.closed:
-                    if ct.reason == "TIME_STOP" and ct.symbol in vst_open:
+                    if ct.symbol in vst_open:
                         vpos = vst_open[ct.symbol]
                         vqty = float(vpos.get("contracts") or 0.0)
                         if vqty > 0:
                             vst_adapter.close_position_market(ct.symbol, ct.side, vqty)
-                            print(f"  [VST×] DEMO TIME_STOP KAPATILDI: {ct.symbol} {ct.side} Qty={vqty}", flush=True)
+                            print(f"  [VST×] DEMO SENKRON KAPATILDI ({ct.reason}): {ct.symbol} {ct.side} Qty={vqty}", flush=True)
                 # Her açık VST pozisyonunun borsadaki SL emrini doğrula / tekilleştir (çökme & çift SL koruması)
                 vst_open_after = vst_adapter.fetch_open_positions()
                 for p in rep.open_positions:
@@ -502,6 +505,9 @@ def main() -> int:
     ap.add_argument("--regime", choices=REGIME_MODES, default=None, help="Rejim filtresi modu (varsayılan: 1h için DUAL_4H, 4h için BTC_4H)")
     ap.add_argument("--min-vol-ratio", type=float, default=None, help="S1 kırılım minimum hacim/SMA20 oranı (varsayılan: 1h için 1.2, 4h için 0.0)")
     ap.add_argument("--time-stop", type=int, default=None, help="Ölü işlem kesici bar sayısı (varsayılan: 1h için 24, 4h için 0)")
+    ap.add_argument("--min-adx4", type=float, default=None, help="v3.0 Coin 4H ADX(14) alt eşiği (varsayılan: 1h için 24.0, 4h için 0.0)")
+    ap.add_argument("--max-ext-atr", type=float, default=None, help="v3.0 Kırılım kovalama üst sınırı ATR (varsayılan: 1h için 1.25, 4h için 0.0)")
+    ap.add_argument("--min-stop-pct", type=float, default=None, help="v3.0 Dar-stop komisyon kalkanı % (varsayılan: 1h için 1.0, 4h için 0.0)")
     ap.add_argument("--enable-s3", action="store_true", help="1H modunda S3 Funding Squeeze'i zorla aç (varsayılan: 1H'de kapalı, 4H'de açık)")
     ap.add_argument("--near-pct", type=float, default=1.5, help="İzleme listesi yakınlık eşiği (%)")
     ap.add_argument("--include-tradfi", action="store_true", help="BingX sentetik hisse/emtia (NC*2USD) kontratlarını da dahil et")
@@ -512,8 +518,9 @@ def main() -> int:
     ap.add_argument("--vst-demo", action="store_true", help="Paper işlemlerini BingX VST Sandbox Demo hesabına aynala (gerçek para yok)")
     ap.add_argument("--full-lev", action="store_true", help="VST Demo'da Çapraz (CROSS) + coinin BingX maks kaldıracını (FullX) kullan (risk $ sabit kalır)")
     ap.add_argument("--max-pos", type=int, default=12, help="Paper modunda güvenlik amaçlı üst pozisyon tavanı (varsayılan: 12)")
-    ap.add_argument("--max-total-risk", type=float, default=25.0, help="Tüm açık işlemlerin toplam kalan SL risk tavanı (% kasa, varsayılan: 25; 0=sınırsız)")
-    ap.add_argument("--max-total-lev", type=float, default=15.0, help="Tüm açık işlemlerin toplam kontrat/kasa oran tavanı (×, varsayılan: 15; 0=sınırsız)")
+    ap.add_argument("--max-same-dir", type=int, default=3, help="Aynı yönde eşzamanlı maks riskli (BE altı) pozisyon (varsayılan: 3; 0=sınırsız)")
+    ap.add_argument("--max-total-risk", type=float, default=8.0, help="Tüm açık işlemlerin toplam kalan SL risk tavanı (% kasa, varsayılan: 8; 0=sınırsız)")
+    ap.add_argument("--max-total-lev", type=float, default=12.0, help="Tüm açık işlemlerin toplam kontrat/kasa oran tavanı (×, varsayılan: 12; 0=sınırsız)")
     ap.add_argument("--paper-status", action="store_true", help="Otomatik Paper Bot güncel karnesini yazdır (ağa çıkmaz)")
     ap.add_argument("--paper-reset", action="store_true", help="Paper Bot veritabanını sıfırla (yeni kasa ile başla)")
     ap.add_argument("--tg-setup", metavar="BOT_TOKEN", help="Gerçek @BotFather tokeni ile Chat ID bulup .env dosyasına kaydet")
@@ -636,6 +643,9 @@ def main() -> int:
     regime_mode = args.regime if args.regime is not None else ("DUAL_4H" if args.tf == "1h" else "BTC_4H")
     min_vol_ratio = args.min_vol_ratio if args.min_vol_ratio is not None else (1.2 if args.tf == "1h" else 0.0)
     time_stop_bars = args.time_stop if args.time_stop is not None else (24 if args.tf == "1h" else 0)
+    min_own_adx4 = args.min_adx4 if args.min_adx4 is not None else (24.0 if args.tf == "1h" else 0.0)
+    max_ext_atr = args.max_ext_atr if args.max_ext_atr is not None else (1.25 if args.tf == "1h" else 0.0)
+    min_stop_pct = args.min_stop_pct if args.min_stop_pct is not None else (1.0 if args.tf == "1h" else 0.0)
     enable_s3 = True if (args.tf == "4h" or args.enable_s3) else False
     enable_momentum = True if args.tf == "1h" else False
     cfg = ScannerConfig(
@@ -651,6 +661,9 @@ def main() -> int:
         enable_s3=enable_s3,
         time_stop_bars=time_stop_bars,
         enable_momentum=enable_momentum,
+        min_own_adx4=min_own_adx4,
+        max_ext_atr=max_ext_atr,
+        min_stop_pct=min_stop_pct,
     )
     top_n = None if args.all else args.top
     paper_ledger = (
@@ -658,6 +671,7 @@ def main() -> int:
             PAPER_DB_FILE, PAPER_JSONL_FILE,
             start_equity=float(args.equity), max_concurrent=args.max_pos,
             max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
+            max_same_dir=args.max_same_dir,
         )
         if args.paper else None
     )
@@ -667,6 +681,7 @@ def main() -> int:
             PAPER_DB_FILE, PAPER_JSONL_FILE,
             start_equity=float(args.equity), max_concurrent=args.max_pos,
             max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
+            max_same_dir=args.max_same_dir,
         )
     ex = build_exchange()
 

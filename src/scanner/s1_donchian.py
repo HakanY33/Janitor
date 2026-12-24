@@ -48,6 +48,10 @@ class ScannerConfig:
     enable_momentum: bool = False  # S2 Momentum V-Dönüş (1H v2.1: 3.5x hacim + 1.5xATR gövde + BTC 1H EMA10)
     mom_vol_mult: float = 3.5
     mom_body_atr: float = 1.5
+    # Janitor v3.0 Kalite & Testere Kalkanları (geriye dönük uyumlu: 0.0 = kapalı; 1H v3.0 varsayılanları CLI'dan verilir)
+    min_own_adx4: float = 0.0      # Coin 4H ADX(14) alt eşiği (1H v3.0: 24.0)
+    max_ext_atr: float = 0.0       # Kırılım kovalama üst sınırı (ATR cinsinden, 1H v3.0: 1.25)
+    min_stop_pct: float = 0.0      # Dar-stop komisyon tuzağı alt sınırı (%, 1H v3.0: 1.0)
 
 
 @dataclass
@@ -134,6 +138,26 @@ def calc_atr(h: np.ndarray, l: np.ndarray, c: np.ndarray, n: int = 14) -> np.nda
     tr[0] = h[0] - l[0]
     tr[1:] = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
     return rma(tr, n)
+
+
+def calc_adx(h: np.ndarray, l: np.ndarray, c: np.ndarray, n: int = 14) -> np.ndarray:
+    """Strictly causal Wilder ADX(n) yönlü trend gücü göstergesi."""
+    if len(h) < 2 * n + 1:
+        return np.full(len(h), np.nan, dtype=float)
+    up = np.diff(h, prepend=h[0])
+    dn = -np.diff(l, prepend=l[0])
+    pdm = np.where((up > dn) & (up > 0), up, 0.0)
+    mdm = np.where((dn > up) & (dn > 0), dn, 0.0)
+    tr = np.empty(len(h), dtype=float)
+    tr[0] = h[0] - l[0]
+    tr[1:] = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    atr_v = rma(tr, n)
+    pdi = 100.0 * np.divide(rma(pdm, n), atr_v, out=np.zeros_like(atr_v), where=atr_v > 1e-12)
+    mdi = 100.0 * np.divide(rma(mdm, n), atr_v, out=np.zeros_like(atr_v), where=atr_v > 1e-12)
+    dx = 100.0 * np.divide(np.abs(pdi - mdi), pdi + mdi, out=np.zeros_like(pdi), where=(pdi + mdi) > 1e-12)
+    out = rma(dx, n)
+    out[: 2 * n] = np.nan
+    return out
 
 
 # ── Decimal Pozisyon Boyutlandırma (CLAUDE.md #4 & #5) ───────────────────────
@@ -275,19 +299,41 @@ def evaluate_symbol(
     tf_lbl = cfg.timeframe.upper()
     bar_close_ts = (pd.Timestamp(ts.iloc[-1]) + tf_delta).isoformat()
 
-    def _calc_own_4h() -> str:
+    def _complete_4h_df() -> pd.DataFrame:
         if cfg.timeframe == "4h":
-            return "BULL" if last_c > float(e50[-1]) else "BEAR"
+            return df_4h
         # 1H veriden yalnızca tamamlanmış 4H mumlarını örnekle (look-ahead yok)
-        d4 = df_4h.set_index("ts").resample("4h", label="left", closed="left").agg({"close": "last"})
+        d4 = df_4h.set_index("ts").resample("4h", label="left", closed="left").agg(
+            {"open": "first", "high": "max", "low": "min", "close": "last"}
+        )
         cnt = df_4h.set_index("ts")["close"].resample("4h", label="left", closed="left").count()
         n_per_4h = max(int(pd.Timedelta("4h") // tf_delta), 1)
-        d4 = d4[cnt == n_per_4h].dropna()
-        if len(d4) >= cfg.regime_len + 1:
-            c4 = d4["close"].to_numpy(dtype=float)
-            e4 = ema(c4, cfg.regime_len)
-            return "BULL" if (not math.isnan(e4[-1]) and c4[-1] > e4[-1]) else "BEAR"
-        return "BULL" if last_c > float(e50[-1]) else "BEAR"
+        return d4[cnt == n_per_4h].dropna()
+
+    d4_complete = _complete_4h_df()
+
+    def _calc_own_4h() -> str:
+        if len(d4_complete) < cfg.regime_len + 1:
+            return "UNKNOWN"  # Fail-closed: yetersiz 4H geçmişte sessizce 1H EMA50'ye düşme (v3.0)
+        c4 = d4_complete["close"].to_numpy(dtype=float)
+        e4 = ema(c4, cfg.regime_len)
+        if math.isnan(e4[-1]):
+            return "UNKNOWN"
+        return "BULL" if c4[-1] > e4[-1] else "BEAR"
+
+    def _calc_own_4h_adx() -> float:
+        if len(d4_complete) < 2 * cfg.atr_len + 2:
+            return float("nan")
+        adx4 = calc_adx(
+            d4_complete["high"].to_numpy(dtype=float),
+            d4_complete["low"].to_numpy(dtype=float),
+            d4_complete["close"].to_numpy(dtype=float),
+            cfg.atr_len,
+        )
+        return float(adx4[-1])
+
+    own_adx4 = _calc_own_4h_adx() if cfg.min_own_adx4 > 0 else float("nan")
+    adx_gate_ok = (cfg.min_own_adx4 <= 0.0) or ((not math.isnan(own_adx4)) and own_adx4 >= cfg.min_own_adx4)
 
     # Rejim belirleme
     if cfg.regime_mode == "DUAL_4H":
@@ -350,26 +396,36 @@ def evaluate_symbol(
     signals: list[SignalCard] = []
     watchlist: SignalCard | None = None
 
-    # 1) S1_BREAKOUT (Donchian + ATR genişleme + Hacim kapısı + 4H Rejim)
+    # 1) S1_BREAKOUT (Donchian + ATR genişleme + Hacim + 4H ADX Testere Kalkanı + 4H Rejim)
+    def _entry_quality_ok(lvl: float) -> bool:
+        if cfg.max_ext_atr > 0.0 and (abs(last_c - lvl) / last_a) > cfg.max_ext_atr:
+            return False
+        if cfg.min_stop_pct > 0.0:
+            stop_pct_est = (cfg.init_mult * last_a / last_c) * 100.0 if last_c > 0 else 0.0
+            if stop_pct_est < cfg.min_stop_pct:
+                return False
+        return True
+
     vol_gate_ok = (cfg.min_vol_ratio <= 0.0) or (vol_ratio >= cfg.min_vol_ratio)
-    if vol_exp and vol_gate_ok:
-        if allow_long and last_c > don_hi:
+    adx_note = f" · 4H ADX={own_adx4:.1f}" if (cfg.min_own_adx4 > 0 and not math.isnan(own_adx4)) else ""
+    if vol_exp and vol_gate_ok and adx_gate_ok:
+        if allow_long and last_c > don_hi and _entry_quality_ok(don_hi):
             why = (
-                f"{tf_lbl} {cfg.don_len}-bar zirve kırılımı ({don_hi:.6g} üstü kapanış) · {reg_lbl} · "
+                f"{tf_lbl} {cfg.don_len}-bar zirve kırılımı ({don_hi:.6g} üstü kapanış) · {reg_lbl}{adx_note} · "
                 f"ATR genişlemesi aktif (hacim {vol_ratio:.2f}×). "
                 f"İlk SL −{cfg.init_mult}×ATR; fiyat yükseldikçe zirveden {cfg.trail_mult}×ATR Chandelier Trail izlenir."
             )
             signals.append(make_card("LONG", "S1_BREAKOUT", don_hi, 0.0, why))
-        elif allow_short and last_c < don_lo:
+        elif allow_short and last_c < don_lo and _entry_quality_ok(don_lo):
             why = (
-                f"{tf_lbl} {cfg.don_len}-bar dip kırılımı ({don_lo:.6g} altı kapanış) · {reg_lbl} · "
+                f"{tf_lbl} {cfg.don_len}-bar dip kırılımı ({don_lo:.6g} altı kapanış) · {reg_lbl}{adx_note} · "
                 f"ATR genişlemesi aktif (hacim {vol_ratio:.2f}×). "
                 f"İlk SL +{cfg.init_mult}×ATR; fiyat düştükçe dipten {cfg.trail_mult}×ATR Chandelier Trail izlenir."
             )
             signals.append(make_card("SHORT", "S1_BREAKOUT", don_lo, 0.0, why))
 
-    # 2) S2_MOMENTUM (Hacim Patlaması V-Dönüş — 4H EMA geride kalsa bile güçlü dönüşü yakalar!)
-    if cfg.enable_momentum and (not signals) and vol_exp and vol_ratio >= cfg.mom_vol_mult and len(c) >= 22:
+    # 2) S2_MOMENTUM (Hacim Patlaması V-Dönüş — 4H EMA geride kalsa bile güçlü dönüşü yakalar; fail-closed BTC 1H)
+    if cfg.enable_momentum and (not signals) and vol_exp and adx_gate_ok and vol_ratio >= cfg.mom_vol_mult and len(c) >= 22:
         last_o = float(o[-1])
         last_h = float(h[-1])
         last_l = float(l[-1])
@@ -381,17 +437,17 @@ def evaluate_symbol(
         if body >= cfg.mom_body_atr * last_a:
             close_top = (last_h - last_c) <= 0.25 * rng
             close_bot = (last_c - last_l) <= 0.25 * rng
-            if last_c > last_o and close_top and last_c > hi20 and (b1_dir in ("BULL", "UNKNOWN")):
+            if last_c > last_o and close_top and last_c > hi20 and b1_dir == "BULL" and _entry_quality_ok(hi20):
                 why = (
                     f"{tf_lbl} Momentum V-Dönüş: {vol_ratio:.2f}× hacim patlaması + {body/last_a:.1f}×ATR gövde + "
-                    f"20-bar zirve kırılımı ({hi20:.6g}) · BTC 1H EMA10: {b1_dir}. "
+                    f"20-bar zirve kırılımı ({hi20:.6g}) · BTC 1H EMA10: {b1_dir}{adx_note}. "
                     f"İlk SL −{cfg.init_mult}×ATR; {cfg.trail_mult}×ATR Chandelier Trail + 24s Time-Stop."
                 )
                 signals.append(make_card("LONG", "S2_MOMENTUM", hi20, 0.0, why))
-            elif last_c < last_o and close_bot and last_c < lo20 and (b1_dir in ("BEAR", "UNKNOWN")):
+            elif last_c < last_o and close_bot and last_c < lo20 and b1_dir == "BEAR" and _entry_quality_ok(lo20):
                 why = (
                     f"{tf_lbl} Momentum V-Dönüş: {vol_ratio:.2f}× hacim patlaması + {body/last_a:.1f}×ATR gövde + "
-                    f"20-bar dip kırılımı ({lo20:.6g}) · BTC 1H EMA10: {b1_dir}. "
+                    f"20-bar dip kırılımı ({lo20:.6g}) · BTC 1H EMA10: {b1_dir}{adx_note}. "
                     f"İlk SL +{cfg.init_mult}×ATR; {cfg.trail_mult}×ATR Chandelier Trail + 24s Time-Stop."
                 )
                 signals.append(make_card("SHORT", "S2_MOMENTUM", lo20, 0.0, why))
