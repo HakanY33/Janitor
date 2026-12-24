@@ -2,11 +2,16 @@
 
 Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
-**Son güncelleme:** 2026-12-23
+**Son güncelleme:** 2026-12-24
 
 ---
 
 ## Şu an
+
+**2026-12-24 — Çoklu Model Kantitatif Denetim Laboratuvarı (`feat/multi-model-quant-lab`):**
+- **Resmi Hakem & Dosya (`scripts/eval_lab.py`, `docs/MULTI_MODEL_AUDIT.md`, `docs/model_reviews/`):** Opus 5.5, GPT, Gemini vb. farklı modellerin üretim koduna dokunmadan aynı 40-coin × 3-küme × 2bp/6bp + 5 Terfi Kapısı standardında bağımsız inceleme ve deney raporu yazabilmesi için ortak laboratuvar kuruldu (`baseline_v21.json`, `TEMPLATE.md`, `gemini_round1_review.md`).
+- **1. Tur Kanıtı:** RC Hawk 1.9 tarzı `TP1 %50 + BE` (`B4`) 3/3 kümede elendi (`Cd20` `\$2,894 → \$1,404`). Canlı Arena'da portföy risk tavanı ile VST `9.80 VST`'ye (`7/8` açık kârda, `ZIL` `+2.58R` kilitli) toparlandı; `XAUT` dar-stop komisyon yükü (`%11.7`) ve aynı-yön DD kırıcı (`Kulvar D`) `v3.0` öncelikleri olarak belirlendi.
+- **Testler:** `tests/test_eval_lab.py` (+3 yeni nedensellik / aynı-yön tavanı / terfi kapısı testi) → **35/35 scanner/arena/lab testi (toplam 571) geçiyor**.
 
 **2026-12-23 — Portföy Risk & Toplam Kontrat Tavanı (`feat/portfolio-risk-cap`):**
 - **Sabit 4-Slot Yerine Dinamik Portföy Sigortası (`paper_bot.py`, `scanner.py`, `arena.py`):** `--max-total-risk` (`%25`, Trail SL girişi/BE'yi geçince pozisyon `\$0` kalan risk sayılır ve otomatik yeni bütçe açar) + `--max-total-lev` (`15×` toplam kontrat/kasa tavanı) eklendi; güvenlik üst tavanı `--max-pos 12` oldu. `scorecard()` artık `open_risk_usd`, `open_risk_pct`, `open_notional_usd` ve `open_notional_lev` metriklerini üretir.
