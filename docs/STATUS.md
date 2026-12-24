@@ -8,6 +8,11 @@ Her oturumun **ilk** okuduğu dosya. Kısa tutulur. Oturum sonunda güncellenir.
 
 ## Şu an
 
+**2026-12-24 — Salt-Okuma Manuel Pozisyon Danışmanı (`Copilot`) & Telegram Canlı VST Satırı (`feat/manual-copilot-and-vst-sync`):**
+- **Manuel Pozisyon Danışmanı (`src/scanner/copilot.py`, `scripts/scanner.py`):** BingX VST'de bot dışında manuel açılmış pozisyonları otomatik okur; hiçbir emre dokunmadan Çift 4H EMA50 + 4H ADX(14) + Chandelier Trail SL + TP1/TP2 analiziyle anti-spam korumalı (`copilot_state.json`) Telegram **TUT / DİKKAT / ÇIKIŞ DÜŞÜN** bildirimi yollar.
+- **Telegram Canlı VST Göstergesi (`src/scanner/notify.py`):** Paper çıkış ve günlük karne kartlarına canlı BingX VST bakiye & MTM satırı eklendi (Paper vs gerçek VST farkı anında görünür).
+- **Testler:** `tests/test_copilot.py` (+2 yeni test) → **39/39 scanner/arena/lab/copilot testi (toplam 575) geçiyor**.
+
 **2026-12-24 — `Janitor v3.0` Çoklu Model Sentezi (`feat/janitor-v3`):**
 - **Sentez Kanıtı (`docs/model_reviews/gemini_round1_review.md`, `gemini_carbon_review.md`, `opus55_round2_results.json`):** `Opus 5.5` (Fresh40 Q4-2026 holdout) ve `Gemini Carbon` (5 kod hatası + 4-küme ADX/noChase/Kelly çalışması) bulguları birleştirilip final 6-aday showdown (`v3_showdown.py`) ile plato merkezi seçildi.
 - **5 Hata Düzeltmesi:** `OHLCV_LIMIT 220 → 620` (`OWN_4H EMA50` gerçek 154-bar hafızası) + `_calc_own_4h` fail-closed `"UNKNOWN"`; `S2_MOMENTUM` fail-closed `BTC 1H`; VST tam kapanış uzlaştırması (Last-Price vs Mark-Price yetim pozisyon koruması); `paper_bot.py` bar-içi tick yuvarlaması; `eval_lab.py` gerçek giriş-anı olay sıralı özsermaye muhasebesi.

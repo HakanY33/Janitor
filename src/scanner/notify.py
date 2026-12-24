@@ -68,38 +68,62 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
     )
 
 
-def format_paper_exit_card(trade, score: dict, timeframe: str = "4h") -> str:
-    """Kapanan sanal işlem için anlık karne bildirimi."""
+def format_paper_exit_card(
+    trade,
+    score: dict,
+    timeframe: str = "4h",
+    vst_snapshot: dict | None = None,
+) -> str:
+    """Kapanan sanal işlem için anlık karne bildirimi (+ canlı BingX VST bakiyesi)."""
     icon = "✅" if trade.net_pnl > 0 else "🛑"
     base = trade.symbol.split("/", 1)[0].upper()
     tv_int = "60" if timeframe == "1h" else "240"
     tv = tradingview_url(trade.symbol, interval=tv_int)
     reason_lbl = str(trade.reason).replace("_", " ")
+    vst_line = (
+        f"\n🛡️ BingX VST Canlı: *{vst_snapshot['balance_vst']:.2f} VST* "
+        f"(MTM `{vst_snapshot['equity_vst']:.2f} VST` | Açık: `{vst_snapshot['open_count']}`)"
+        if vst_snapshot else ""
+    )
     return (
         f"{icon} *JANITOR PAPER KAPANDI | {base}USDT {trade.side}*\n"
         f"Sonuç: *{reason_lbl}* · `{trade.net_r:+.2f} R` (`{trade.net_pnl:+.2f}$`)\n"
         f"Giriş `{trade.entry_price}` → Çıkış `{trade.exit_price}`\n"
         f"Maliyet: Komisyon `-${trade.fees:.2f}` | Funding `{-trade.funding:+.2f}$`\n\n"
-        f"💰 Güncel Kasa: *${score['cash_equity']:.2f}* (MTM `${score['mtm_equity']:.2f}` | `{score['return_pct']:+.1f}%`)\n"
+        f"💰 Paper Kasa: *${score['cash_equity']:.2f}* (MTM `${score['mtm_equity']:.2f}` | `{score['return_pct']:+.1f}%`)"
+        f"{vst_line}\n"
         f"📈 Karne: `{score['closed_count']}` işlem | WR `%{score['win_rate_pct']}` | PF `{score['profit_factor']}`\n"
         f"[TradingView Grafiği]({tv})"
     )
 
 
-def format_daily_scorecard(score: dict, btc_regime: str, btc_close: float, open_positions: list) -> str:
-    """Günlük tek bakışta kontrol özeti."""
+def format_daily_scorecard(
+    score: dict,
+    btc_regime: str,
+    btc_close: float,
+    open_positions: list,
+    vst_snapshot: dict | None = None,
+) -> str:
+    """Günlük tek bakışta kontrol özeti (+ canlı BingX VST bakiyesi)."""
     lines = [
         "📊 *JANITOR PAPER — GÜNLÜK KARNE*",
         f"BTC Rejim: `{btc_regime}` (`${btc_close:,.1f}`)",
         "",
-        f"💰 Kasa: `${score['start_equity']:.0f}` → *${score['mtm_equity']:.2f}* (`{score['return_pct']:+.2f}%`)",
+        f"💰 Paper Kasa: `${score['start_equity']:.0f}` → *${score['mtm_equity']:.2f}* (`{score['return_pct']:+.2f}%`)",
         f"• Nakit: `${score['cash_equity']:.2f}` | Açık MTM: `{score['unrealized_pnl']:+.2f}$`",
+    ]
+    if vst_snapshot:
+        lines.append(
+            f"🛡️ BingX VST Canlı: *{vst_snapshot['balance_vst']:.2f} VST* "
+            f"(MTM `{vst_snapshot['equity_vst']:.2f} VST` | Açık: `{vst_snapshot['open_count']}`)"
+        )
+    lines.extend([
         f"• Maks DD: `%{score['max_dd_pct']}` | Toplam Net R: `{score['total_net_r']:+.2f} R`",
         f"• Kapalı İşlem: `{score['closed_count']}` ({score['win_count']}W / {score['loss_count']}L · WR `%{score['win_rate_pct']}` · PF `{score['profit_factor']}`)",
         f"• Komisyon+Funding: `-${score['total_fees'] + score['total_funding']:.2f}`",
         "",
         f"📂 *Açık Pozisyonlar ({len(open_positions)}):*",
-    ]
+    ])
     if not open_positions:
         lines.append("• Şu an açık pozisyon yok.")
     for p in open_positions[:8]:
