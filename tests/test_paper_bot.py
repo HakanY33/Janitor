@@ -239,3 +239,49 @@ def test_portfolio_total_notional_lev_cap(tmp_path: Path):
     assert "PAPER_SKIP_NOTIONAL_CAP" in events
     sc = led.scorecard()
     assert sc["open_notional_lev"] <= 0.8
+
+
+def test_v3_max_same_dir_cap_and_be_frees_same_dir_slot(tmp_path: Path):
+    """Janitor v3.0: max_same_dir yalnızca riskli (BE altı) aynı-yön pozisyonları sayar; BE+ olan slotu boşaltır."""
+    db = tmp_path / "paper_sd.db"
+    jl = tmp_path / "paper_sd.jsonl"
+    cfg = ScannerConfig(regime_mode="BTC_4H", equity=Decimal("100"), risk_pct=Decimal("2.0"), max_lev=Decimal("4"))
+    base = [100.0 + (0.2 if i % 2 == 0 else -0.2) for i in range(70)]
+    df_a = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [3000.0])
+    df_b = _make_df(base + [112.0], spread=0.3, vol=[1000.0] * 70 + [2500.0])
+    btc = _make_df([80000.0 + i * 100.0 for i in range(71)], spread=50.0)
+
+    s_a, _ = evaluate_symbol("SOL/USDT:USDT", df_a, btc, META, cfg)
+    s_b, _ = evaluate_symbol("ETH/USDT:USDT", df_b, btc, META, cfg)
+    sigs = sorted(s_a + s_b, key=lambda x: -x.vol_ratio)
+
+    led = PaperLedger(
+        db, jl, start_equity=100.0, max_concurrent=12,
+        max_total_risk_pct=25.0, max_total_notional_lev=15.0, max_same_dir=1,
+    )
+    rep1 = led.process_cycle(
+        cfg, sigs,
+        {"SOL/USDT:USDT": df_a, "ETH/USDT:USDT": df_b},
+        {"SOL/USDT:USDT": META, "ETH/USDT:USDT": META},
+        {},
+    )
+    assert len(rep1.opened) == 1 and rep1.opened[0].symbol == "SOL/USDT:USDT"
+    events1 = [json.loads(line)["event"] for line in jl.read_text(encoding="utf-8").splitlines()]
+    assert "PAPER_SKIP_SAME_DIR_CAP" in events1
+
+    # SOL ralli yapıp Trail SL'i girişin üstüne (BE+) çıkarınca riskli LONG sayısı 0'a düşer -> ETH artık açılabilir!
+    df_a_rally = _make_df(base + [112.0, 122.0, 132.0, 142.0], spread=0.3)
+    df_b_new = _make_df(base + [100.1, 100.2, 100.1, 112.0], spread=0.3, vol=[1000.0] * 73 + [2500.0])
+    btc2 = _make_df([80000.0 + i * 100.0 for i in range(74)], spread=50.0)
+    s_b2, _ = evaluate_symbol("ETH/USDT:USDT", df_b_new, btc2, META, cfg)
+
+    rep2 = led.process_cycle(
+        cfg, s_b2,
+        {"SOL/USDT:USDT": df_a_rally, "ETH/USDT:USDT": df_b_new},
+        {"SOL/USDT:USDT": META, "ETH/USDT:USDT": META},
+        {},
+    )
+    assert len(rep2.opened) == 1 and rep2.opened[0].symbol == "ETH/USDT:USDT"
+    sc = led.scorecard()
+    assert sc["open_count"] == 2
+    assert sc["open_long_risky"] == 1  # Yalnızca ETH riskli; SOL BE+ kilitli!

@@ -240,22 +240,28 @@ def summarize_trades(
     days = max((max(t["exit_ts"] for t in trades) - min(t["entry_ts"] for t in trades)).days, 1)
 
     ordered = sorted(trades, key=lambda t: (t["entry_ts"], -float(t.get("vol_ratio", 0.0))))
-    taken, open_pos = [], []  # list of (exit_ts, side)
+    eq, pk, mdd = 100.0, 100.0, 0.0
+    taken: list[dict] = []
+    open_pos: list[tuple[pd.Timestamp, str, float, float]] = []  # (exit_ts, side, risk_usd_at_entry, net_r)
+
+    def _flush_until(cutoff: pd.Timestamp | None) -> None:
+        nonlocal eq, pk, mdd, open_pos
+        due = sorted([p for p in open_pos if cutoff is None or p[0] <= cutoff], key=lambda p: p[0])
+        open_pos = [p for p in open_pos if not (cutoff is None or p[0] <= cutoff)]
+        for _, _, r_usd, r_mult in due:
+            eq = max(eq + r_usd * r_mult, 0.01)
+            pk = max(pk, eq)
+            mdd = max(mdd, (pk - eq) / pk if pk > 0 else 0.0)
+
     for t in ordered:
-        open_pos = [(ex, sd) for ex, sd in open_pos if ex > t["entry_ts"]]
+        _flush_until(t["entry_ts"])
         if len(open_pos) >= max_conc:
             continue
-        if max_same_dir > 0 and sum(1 for _, sd in open_pos if sd == t["side"]) >= max_same_dir:
+        if max_same_dir > 0 and sum(1 for _, sd, _, _ in open_pos if sd == t["side"]) >= max_same_dir:
             continue
         taken.append(t)
-        open_pos.append((t["exit_ts"], t["side"]))
-
-    eq, pk, mdd = 100.0, 100.0, 0.0
-    for t in sorted(taken, key=lambda x: x["exit_ts"]):
-        eq += eq * risk_pct * t["net_r"]
-        eq = max(eq, 0.01)
-        pk = max(pk, eq)
-        mdd = max(mdd, (pk - eq) / pk if pk > 0 else 0.0)
+        open_pos.append((t["exit_ts"], t["side"], eq * risk_pct, t["net_r"]))
+    _flush_until(None)
 
     cagr = ((eq / 100.0) ** (365.0 / days) - 1.0) if eq > 0.01 else -1.0
     calmar = (cagr / mdd) if mdd > 1e-6 else (99.0 if cagr > 0 else 0.0)

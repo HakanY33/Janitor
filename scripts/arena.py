@@ -213,11 +213,15 @@ def main() -> int:
     ap.add_argument("--vst-demo", action="store_true", help="Janitor işlemlerini BingX VST Sandbox Demo hesabına aynala")
     ap.add_argument("--full-lev", action="store_true", help="BingX VST'de Cross + coinin maks kaldıracını (FullX) kullan")
     ap.add_argument("--equity", type=Decimal, default=Decimal("10"), help="Başlangıç sanal kasa (varsayılan: 10)")
-    ap.add_argument("--risk", type=Decimal, default=Decimal("2.5"), help="İşlem başına risk % (varsayılan: 2.5)")
+    ap.add_argument("--risk", type=Decimal, default=Decimal("2.0"), help="İşlem başına risk % (varsayılan: 2.0)")
     ap.add_argument("--max-lev", type=Decimal, default=Decimal("5"), help="Tek pozisyon kontrat tavanı (varsayılan: 5)")
     ap.add_argument("--max-pos", type=int, default=12, help="Güvenlik amaçlı üst pozisyon tavanı (varsayılan: 12)")
-    ap.add_argument("--max-total-risk", type=float, default=25.0, help="Janitor toplam açık kalan SL risk tavanı (% kasa, varsayılan: 25; BE üstü=0)")
-    ap.add_argument("--max-total-lev", type=float, default=15.0, help="Janitor toplam açık kontrat/kasa tavanı (×, varsayılan: 15)")
+    ap.add_argument("--max-same-dir", type=int, default=3, help="Janitor aynı yönde maks riskli (BE altı) pozisyon (varsayılan: 3)")
+    ap.add_argument("--max-total-risk", type=float, default=8.0, help="Janitor toplam açık kalan SL risk tavanı (% kasa, varsayılan: 8; BE üstü=0)")
+    ap.add_argument("--max-total-lev", type=float, default=12.0, help="Janitor toplam açık kontrat/kasa tavanı (×, varsayılan: 12)")
+    ap.add_argument("--min-adx4", type=float, default=24.0, help="v3.0 Coin 4H ADX(14) alt eşiği (varsayılan: 24.0)")
+    ap.add_argument("--max-ext-atr", type=float, default=1.25, help="v3.0 Kırılım kovalama üst sınırı ATR (varsayılan: 1.25)")
+    ap.add_argument("--min-stop-pct", type=float, default=1.0, help="v3.0 Dar-stop komisyon kalkanı % (varsayılan: 1.0)")
     ap.add_argument("--min-vol", type=float, default=500_000.0, help="Janitor min 24s hacim (varsayılan: 500k)")
     ap.add_argument("--jan-top", type=int, default=None, help="Janitor maks coin sayısı (boşsa tüm likitler)")
     ap.add_argument("--hawk-top", type=int, default=50, help="RC Hawk 15m taranacak en likit coin sayısı (varsayılan: 50)")
@@ -270,11 +274,13 @@ def main() -> int:
         equity=args.equity, risk_pct=args.risk, max_lev=args.max_lev,
         min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24,
         enable_momentum=True,
+        min_own_adx4=args.min_adx4, max_ext_atr=args.max_ext_atr, min_stop_pct=args.min_stop_pct,
     )
     jan_ledger = PaperLedger(
         PAPER_DB_FILE, PAPER_JSONL_FILE,
         start_equity=float(args.equity), max_concurrent=args.max_pos,
         max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
+        max_same_dir=args.max_same_dir,
     )
     hawk_ledger = HawkLedger(HAWK_DB_FILE, HAWK_JSONL_FILE, start_equity=float(args.equity), max_concurrent=min(args.max_pos, 10))
     vst_adapter = BingxVstDemoAdapter() if args.vst_demo else None
@@ -296,7 +302,7 @@ def main() -> int:
         run_jan = force_janitor or (hour_key != last_jan_hour)
 
         if run_jan:
-            print(f"\n[ARENA]  === SAATLİK JANITOR S1 v2.1 (1H DUAL_4H + VOL>=1.2x + TS24h + S2_MOM) + VST ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
+            print(f"\n[ARENA]  === SAATLİK JANITOR v3.0 (1H DUAL_4H + ADX4>={jan_cfg.min_own_adx4:g} + NC<={jan_cfg.max_ext_atr:g} + MS>={jan_cfg.min_stop_pct:g}% + S2_MOM) + VST ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
             res = run_scan(
                 ex, jan_cfg, top_n=args.jan_top, min_quote_vol=args.min_vol,
                 notify_tg=not args.no_telegram, include_tradfi=False,

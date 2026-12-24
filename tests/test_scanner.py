@@ -314,4 +314,57 @@ def test_s2_momentum_v_reversal_bypasses_stale_4h_bear_with_btc_1h_bull():
     sigs_blk, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_v21, btc_1h=btc_1h_bear)
     assert sigs_blk == []
 
+    # v3.0 Fail-Closed: missing BTC 1H (UNKNOWN) MUST also block S2_MOMENTUM!
+    sigs_unk, _ = evaluate_symbol("SOL/USDT:USDT", df_1h, btc_4h_bear, META_STD, cfg_v21, btc_1h=None)
+    assert sigs_unk == []
+
+
+def test_v3_adx4_nochase_minstop_and_own4h_fail_closed():
+    """Janitor v3.0: 4H ADX(14), kovalama üst sınırı (max_ext_atr), dar-stop (min_stop_pct) ve yetersiz 4H'de fail-closed."""
+    # 1) Yetersiz 1H geçmişi (100 bar = 25 4H bar < 51) -> OWN_4H fail-closed ("UNKNOWN"), sessizce 1H EMA50'ye düşmemeli!
+    short_closes = [85.0 + i * 0.2 for i in range(60)] + [97.0] * 39 + [108.0]
+    df_short = _make_1h_df(short_closes, spread=0.2, vol=[1000.0] * 99 + [2500.0])
+    btc_bull = _make_4h_df([80000.0 + i * 80.0 for i in range(80)], spread=50.0)
+    cfg_dual = ScannerConfig(timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H", min_vol_ratio=1.2, enable_s3=False)
+    sigs_short, _ = evaluate_symbol("NEWCOIN/USDT:USDT", df_short, btc_bull, META_STD, cfg_dual)
+    assert sigs_short == []
+
+    # 2) Yeterli 1H geçmişi (300 bar = 75 4H bar) + güçlü trend (yüksek 4H ADX) + temiz kırılım
+    trend_closes = [50.0 + i * 0.35 for i in range(230)] + [130.5 + (0.1 if i % 2 == 0 else -0.1) for i in range(69)] + [132.2]
+    df_trend = _make_1h_df(trend_closes, spread=0.35, vol=[1000.0] * 299 + [2500.0])
+
+    # a) Kovalama üst sınırı (max_ext_atr=0.5) aşırı uzak kırılımı engeller, 3.0 izin verir
+    cfg_tight_nc = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        min_vol_ratio=1.2, enable_s3=False, min_own_adx4=20.0, max_ext_atr=0.5, min_stop_pct=1.0,
+    )
+    sigs_nc, _ = evaluate_symbol("SOL/USDT:USDT", df_trend, btc_bull, META_STD, cfg_tight_nc)
+    assert sigs_nc == []
+
+    cfg_ok = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        min_vol_ratio=1.2, enable_s3=False, min_own_adx4=20.0, max_ext_atr=3.0, min_stop_pct=1.0,
+    )
+    sigs_ok, _ = evaluate_symbol("SOL/USDT:USDT", df_trend, btc_bull, META_STD, cfg_ok)
+    assert len(sigs_ok) == 1 and "4H ADX=" in sigs_ok[0].why_tr
+
+    # b) Dar-stop komisyon tuzağı (min_stop_pct=5.0 -> ~%1.5 stopu engeller)
+    cfg_ms = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="DUAL_4H",
+        min_vol_ratio=1.2, enable_s3=False, min_own_adx4=20.0, max_ext_atr=3.0, min_stop_pct=5.0,
+    )
+    sigs_ms, _ = evaluate_symbol("XAUT/USDT:USDT", df_trend, btc_bull, META_STD, cfg_ms)
+    assert sigs_ms == []
+
+    # c) Yatay testere coin (sinüsoidal salınım -> düşük 4H ADX < 20) -> min_own_adx4=24 tarafından engellenir
+    import math
+    chop_closes = [100.0 + 2.0 * math.sin(i * 0.45) for i in range(299)] + [105.0]
+    df_chop = _make_1h_df(chop_closes, spread=0.8, vol=[1000.0] * 299 + [2500.0])
+    cfg_adx = ScannerConfig(
+        timeframe="1h", don_len=60, trail_mult=3.5, regime_mode="BTC_4H",
+        min_vol_ratio=1.2, enable_s3=False, min_own_adx4=24.0,
+    )
+    sigs_chop, _ = evaluate_symbol("CHOP/USDT:USDT", df_chop, btc_bull, META_STD, cfg_adx)
+    assert sigs_chop == []
+
 
