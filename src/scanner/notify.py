@@ -74,9 +74,10 @@ def format_paper_exit_card(trade, score: dict, timeframe: str = "4h") -> str:
     base = trade.symbol.split("/", 1)[0].upper()
     tv_int = "60" if timeframe == "1h" else "240"
     tv = tradingview_url(trade.symbol, interval=tv_int)
+    reason_lbl = str(trade.reason).replace("_", " ")
     return (
         f"{icon} *JANITOR PAPER KAPANDI | {base}USDT {trade.side}*\n"
-        f"Sonuç: *{trade.reason}* · `{trade.net_r:+.2f} R` (`{trade.net_pnl:+.2f}$`)\n"
+        f"Sonuç: *{reason_lbl}* · `{trade.net_r:+.2f} R` (`{trade.net_pnl:+.2f}$`)\n"
         f"Giriş `{trade.entry_price}` → Çıkış `{trade.exit_price}`\n"
         f"Maliyet: Komisyon `-${trade.fees:.2f}` | Funding `{-trade.funding:+.2f}$`\n\n"
         f"💰 Güncel Kasa: *${score['cash_equity']:.2f}* (MTM `${score['mtm_equity']:.2f}` | `{score['return_pct']:+.1f}%`)\n"
@@ -165,17 +166,26 @@ def send_telegram(text: str, timeout: int = 10) -> tuple[bool, str]:
         return False, "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID tanımlı değil (atlandı)"
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    body = json.dumps({
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "Markdown",
-        "disable_web_page_preview": True,
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                return True, "Telegram bildirimi gönderildi"
-            return False, f"Telegram HTTP {resp.status}"
-    except urllib.error.URLError as exc:
-        return False, f"Telegram hatası: {exc}"
+    for parse_mode in ("Markdown", None):
+        payload: dict = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    suffix = "" if parse_mode else " (düz metin yedek)"
+                    return True, f"Telegram bildirimi gönderildi{suffix}"
+                return False, f"Telegram HTTP {resp.status}"
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and parse_mode is not None:
+                continue  # Markdown parse hatasında düz metinle yeniden dene (bildirim asla düşmesin)
+            return False, f"Telegram hatası: HTTP {exc.code}"
+        except urllib.error.URLError as exc:
+            return False, f"Telegram hatası: {exc}"
+    return False, "Telegram bildirimi gönderilemedi"
