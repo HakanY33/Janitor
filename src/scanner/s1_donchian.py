@@ -52,6 +52,8 @@ class ScannerConfig:
     min_own_adx4: float = 0.0      # Coin 4H ADX(14) alt eşiği (1H v3.0: 24.0)
     max_ext_atr: float = 0.0       # Kırılım kovalama üst sınırı (ATR cinsinden, 1H v3.0: 1.25)
     min_stop_pct: float = 0.0      # Dar-stop komisyon tuzağı alt sınırı (%, 1H v3.0: 1.0)
+    # Janitor v4.0 Asimetrik Motor seçici ("v3_donchian" | "v4_asym")
+    engine_mode: str = "v3_donchian"
 
 
 @dataclass
@@ -75,6 +77,10 @@ class SignalCard:
     min_order_ok: bool
     dist_to_breakout_pct: float
     why_tr: str
+    take_profit: float | None = None
+    exit_mode: str = "TRAIL_1H"       # "TRAIL_1H" | "TRAIL_4H" | "FIXED_TP"
+    trail_mult_override: float = 0.0  # >0 ise cfg.trail_mult yerine pozisyon-özel trail çarpanı
+    max_hold_hours: int = 0           # >0 ise FIXED_TP sert zaman çıkışı / TRAIL ölü işlem kesici (saat)
 
     def to_dict(self) -> dict:
         return asdict(self)

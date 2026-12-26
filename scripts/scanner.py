@@ -56,6 +56,7 @@ from src.scanner.s1_donchian import (
     compute_trail_update,
     evaluate_symbol,
 )
+from src.scanner.v4_asymmetric import compute_market_flush_breadth, evaluate_v4_symbol
 from src.scanner.vst_adapter import BingxVstDemoAdapter
 
 SCANNER_DIR = Path("logs/scanner")
@@ -248,7 +249,8 @@ def run_scan(
     all_needed = list(dict.fromkeys(["BTC/USDT:USDT", *pos_syms, *paper_syms, *symbols]))
 
     tf_u = cfg.timeframe.upper()
-    print(f"[TARAMA] {len(symbols)} BingX USDT vadeli sembol taranıyor (tf={tf_u}, don={cfg.don_len}, trail={cfg.trail_mult}ATR, rejim={cfg.regime_mode})...", flush=True)
+    mode_lbl = "v4.0 ASİMETRİK (4H_DON20_L + 1H_SWP2R_S + 4H_PB_S + 4H_S4_L)" if cfg.engine_mode == "v4_asym" else f"v3.0 don={cfg.don_len}"
+    print(f"[TARAMA] {len(symbols)} BingX USDT vadeli sembol taranıyor (tf={tf_u}, motor={mode_lbl}, rejim={cfg.regime_mode})...", flush=True)
 
     frames: dict[str, pd.DataFrame] = {}
     metas: dict[str, MarketMeta] = {}
@@ -257,7 +259,7 @@ def run_scan(
 
     # 1) Önce BTC 4H rejim + BTC 1H kısa vade momentum verisini ve toplu anlık funding oranlarını çek
     btc_4h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="4h", limit=180)
-    btc_1h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="1h", limit=60) if cfg.enable_momentum else None
+    btc_1h = fetch_closed_ohlcv(ex, "BTC/USDT:USDT", timeframe="1h", limit=60) if (cfg.enable_momentum and cfg.engine_mode != "v4_asym") else None
     if cfg.timeframe == "4h":
         frames["BTC/USDT:USDT"] = btc_4h
     btc_regime, btc_close, btc_ema = compute_btc_regime(btc_4h, cfg.regime_len)
@@ -268,30 +270,67 @@ def run_scan(
     signals: list[SignalCard] = []
     watchlist: list[SignalCard] = []
 
-    for idx, sym in enumerate(all_needed, 1):
-        if sym not in ex.markets:
-            continue
-        try:
-            df = frames[sym] if sym in frames else fetch_closed_ohlcv(ex, sym, timeframe=cfg.timeframe, limit=OHLCV_LIMIT)
-            frames[sym] = df
-            meta = extract_meta(ex.markets[sym])
-            metas[sym] = meta
-            if ex.markets[sym].get("taker") is not None:
-                taker_fees[sym] = Decimal(str(ex.markets[sym]["taker"]))
-            if sym not in symbols:
+    if cfg.engine_mode == "v4_asym":
+        # v4.0 Asimetrik: Önce tüm 1H mumları çek -> nedensel S4 piyasa panik yaygınlığını (breadth) hesapla -> değerlendir
+        for idx, sym in enumerate(all_needed, 1):
+            if sym not in ex.markets:
                 continue
-            fund = fetch_recent_funding(ex, sym, batch_rate=batch_funding.get(sym))
-            sigs, near = evaluate_symbol(sym, df, btc_4h, meta, cfg, funding_rates=fund, btc_1h=btc_1h)
+            try:
+                df = frames[sym] if sym in frames else fetch_closed_ohlcv(ex, sym, timeframe="1h", limit=OHLCV_LIMIT)
+                frames[sym] = df
+                metas[sym] = extract_meta(ex.markets[sym])
+                if ex.markets[sym].get("taker") is not None:
+                    taker_fees[sym] = Decimal(str(ex.markets[sym]["taker"]))
+            except ccxt.BaseError as exc:
+                errors.append(f"{sym}: {exc}")
+            if idx % 30 == 0:
+                print(f"  ... {idx}/{len(all_needed)} veri indirildi", flush=True)
+
+        scanned_frames = {s: frames[s] for s in symbols if s in frames}
+        flush_breadth, valid_br = compute_market_flush_breadth(scanned_frames)
+        print(f"[PANİK]  48s Sistemik Çöküş Breadth: %{flush_breadth*100:.1f} ({valid_br} geçerli coin; S4 eşiği >=%25)", flush=True)
+
+        for sym in symbols:
+            df = frames.get(sym)
+            meta = metas.get(sym)
+            if df is None or meta is None or df.empty:
+                continue
+            fund = [batch_funding[sym]] if sym in batch_funding else None
+            sigs, near = evaluate_v4_symbol(
+                sym, df, btc_4h, meta, cfg,
+                market_flush_breadth=flush_breadth, funding_rates=fund,
+            )
             signals.extend(sigs)
             if near is not None:
                 watchlist.append(near)
-        except ccxt.BaseError as exc:
-            errors.append(f"{sym}: {exc}")
-        if idx % 20 == 0:
-            print(f"  ... {idx}/{len(all_needed)} tarandı ({len(signals)} sinyal, {len(watchlist)} pusuda)", flush=True)
 
-    # RankVOL önceliği: S1 ve S2 Momentum eşit öncelikli, en yüksek hacim sıçraması en üste!
-    signals.sort(key=lambda s: (0 if s.kind in ("S1_BREAKOUT", "S2_MOMENTUM") else 1, -s.vol_ratio))
+        # Öncelik: 1) V4_S4_FLUSH_4H_LONG (PF 2.25) -> 2) Diğer v4 bacakları RankVOL hacim sırası
+        signals.sort(key=lambda s: (0 if s.kind == "V4_S4_FLUSH_4H_LONG" else 1, -s.vol_ratio))
+    else:
+        for idx, sym in enumerate(all_needed, 1):
+            if sym not in ex.markets:
+                continue
+            try:
+                df = frames[sym] if sym in frames else fetch_closed_ohlcv(ex, sym, timeframe=cfg.timeframe, limit=OHLCV_LIMIT)
+                frames[sym] = df
+                meta = extract_meta(ex.markets[sym])
+                metas[sym] = meta
+                if ex.markets[sym].get("taker") is not None:
+                    taker_fees[sym] = Decimal(str(ex.markets[sym]["taker"]))
+                if sym not in symbols:
+                    continue
+                fund = fetch_recent_funding(ex, sym, batch_rate=batch_funding.get(sym))
+                sigs, near = evaluate_symbol(sym, df, btc_4h, meta, cfg, funding_rates=fund, btc_1h=btc_1h)
+                signals.extend(sigs)
+                if near is not None:
+                    watchlist.append(near)
+            except ccxt.BaseError as exc:
+                errors.append(f"{sym}: {exc}")
+            if idx % 20 == 0:
+                print(f"  ... {idx}/{len(all_needed)} tarandı ({len(signals)} sinyal, {len(watchlist)} pusuda)", flush=True)
+
+        # RankVOL önceliği: S1 ve S2 Momentum eşit öncelikli, en yüksek hacim sıçraması en üste!
+        signals.sort(key=lambda s: (0 if s.kind in ("S1_BREAKOUT", "S2_MOMENTUM") else 1, -s.vol_ratio))
     watchlist.sort(key=lambda w: (w.dist_to_breakout_pct, -w.vol_ratio))
 
     # 3) Açık pozisyonların Chandelier Trail SL güncellemelerini hesapla
@@ -399,6 +438,7 @@ def run_scan(
                     min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
                     time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
                     min_own_adx4=cfg.min_own_adx4, max_ext_atr=cfg.max_ext_atr, min_stop_pct=cfg.min_stop_pct,
+                    engine_mode=cfg.engine_mode,
                 )
                 for p in rep.opened:
                     if p.symbol in vst_open:
@@ -410,9 +450,10 @@ def run_scan(
                             card, meta, vst_cfg, leverage=int(cfg.max_lev), full_leverage=full_lev,
                         )
                         if res_vst:
+                            tp_txt = f" | TP={res_vst.tp_price}" if res_vst.tp_price else ""
                             print(
                                 f"  [VST+] DEMO EMİR AÇILDI ({res_vst.leverage_used}× Cross): {res_vst.symbol} {res_vst.side} "
-                                f"Qty={res_vst.qty} @ {res_vst.entry_price} | SL={res_vst.sl_price}",
+                                f"Qty={res_vst.qty} @ {res_vst.entry_price} | SL={res_vst.sl_price}{tp_txt}",
                                 flush=True,
                             )
                         else:
@@ -425,7 +466,7 @@ def run_scan(
                         if vqty > 0:
                             vst_adapter.close_position_market(ct.symbol, ct.side, vqty)
                             print(f"  [VST×] DEMO SENKRON KAPATILDI ({ct.reason}): {ct.symbol} {ct.side} Qty={vqty}", flush=True)
-                # Her açık VST pozisyonunun borsadaki SL emrini doğrula / tekilleştir (çökme & çift SL koruması)
+                # Her açık VST pozisyonunun borsadaki SL (+ sabit hedefliyse TP) emrini doğrula / tekilleştir
                 vst_open_after = vst_adapter.fetch_open_positions()
                 for p in rep.open_positions:
                     if p.symbol in vst_open_after and p.symbol in metas:
@@ -437,6 +478,12 @@ def run_scan(
                             )
                             if changed:
                                 print(f"  [VST~] DEMO SL SENKRONİZE EDİLDİ: {p.symbol} {p.side} -> {sl_px}", flush=True)
+                            if p.take_profit is not None and p.take_profit > 0:
+                                tp_chg, tp_px = vst_adapter.sync_take_profit(
+                                    p.symbol, p.side, vqty, p.take_profit, metas[p.symbol].tick,
+                                )
+                                if tp_chg:
+                                    print(f"  [VST~] DEMO TP SENKRONİZE EDİLDİ: {p.symbol} {p.side} -> {tp_px}", flush=True)
                 snap = vst_adapter.fetch_live_snapshot()
                 snap["ts"] = datetime.now(timezone.utc).isoformat()
                 vst_snap = snap
@@ -553,6 +600,9 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="Tek seferlik tarama yap ve çık")
     ap.add_argument("--watch", action="store_true", help="Her 4H UTC kapanışında sürekli tara")
     ap.add_argument("--tf", choices=("1h", "4h"), default="4h", help="Tarama mum dilimi: 1h (hızlı) veya 4h (varsayılan: 4h)")
+    ap.add_argument("--engine", choices=("v4_asym", "v3_donchian"), default="v4_asym", help="Strateji motoru: v4_asym (varsayılan) veya v3_donchian")
+    ap.add_argument("--daily-loss-cap", type=float, default=6.0, help="Günlük zarar kilidi % (0=kapalı, varsayılan: 6.0)")
+    ap.add_argument("--no-one-per-coin-day", action="store_true", help="Coin başına günde 1 işlem kısıtını kapat")
     ap.add_argument("--don-len", type=int, default=None, help="Donchian periyodu (varsayılan: 1h için 60, 4h için 40)")
     ap.add_argument("--trail-mult", type=float, default=None, help="Chandelier Trail ATR çarpanı (varsayılan: 1h için 3.5, 4h için 3.0)")
     ap.add_argument("--top", type=int, default=80, help="24s hacme göre en likit N sembol (varsayılan: 80)")
@@ -723,6 +773,7 @@ def main() -> int:
         min_own_adx4=min_own_adx4,
         max_ext_atr=max_ext_atr,
         min_stop_pct=min_stop_pct,
+        engine_mode=args.engine,
     )
     top_n = None if args.all else args.top
     paper_ledger = (
@@ -731,6 +782,8 @@ def main() -> int:
             start_equity=float(args.equity), max_concurrent=args.max_pos,
             max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
             max_same_dir=args.max_same_dir,
+            daily_loss_cap_pct=args.daily_loss_cap,
+            one_per_coin_day=not args.no_one_per_coin_day,
         )
         if args.paper else None
     )
@@ -741,6 +794,8 @@ def main() -> int:
             start_equity=float(args.equity), max_concurrent=args.max_pos,
             max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
             max_same_dir=args.max_same_dir,
+            daily_loss_cap_pct=args.daily_loss_cap,
+            one_per_coin_day=not args.no_one_per_coin_day,
         )
     ex = build_exchange()
 

@@ -28,9 +28,11 @@ from src.scanner.s1_donchian import (
     round_tick,
     size_position,
 )
+from src.scanner.v4_asymmetric import V4_SIGNAL_KINDS, resample_complete_4h
 
 DEFAULT_TAKER_FEE = Decimal("0.0005")  # BingX standart taker %0.05 (borsadan da alınabilir)
 DEFAULT_SLIP_BPS = Decimal("2")        # 2 bps aleyhte kayma
+ALLOWED_SIGNAL_KINDS = ("S1_BREAKOUT", "S2_MOMENTUM", "S3_FUNDING_SQUEEZE", *V4_SIGNAL_KINDS)
 
 
 @dataclass
@@ -53,6 +55,10 @@ class PaperPos:
     breakout_level: float
     vol_ratio: float
     why_tr: str
+    take_profit: float | None = None
+    exit_mode: str = "TRAIL_1H"
+    trail_mult: float = 0.0
+    max_hold_hours: int = 0
 
 
 @dataclass
@@ -105,6 +111,8 @@ class PaperLedger:
         max_total_risk_pct: float = 25.0,
         max_total_notional_lev: float = 15.0,
         max_same_dir: int = 0,
+        daily_loss_cap_pct: float = 0.0,
+        one_per_coin_day: bool = False,
     ):
         self.db_path = Path(db_path)
         self.jsonl_path = Path(jsonl_path)
@@ -116,6 +124,8 @@ class PaperLedger:
         self.max_total_risk_pct = max_total_risk_pct
         self.max_total_notional_lev = max_total_notional_lev
         self.max_same_dir = max_same_dir
+        self.daily_loss_cap_pct = daily_loss_cap_pct
+        self.one_per_coin_day = one_per_coin_day
         self._init_db(start_equity)
 
     @staticmethod
@@ -142,7 +152,10 @@ class PaperLedger:
                     cash_equity REAL NOT NULL,
                     peak_mtm REAL NOT NULL,
                     max_dd_pct REAL NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    day_key TEXT NOT NULL DEFAULT '',
+                    day_start_equity REAL NOT NULL DEFAULT 0.0,
+                    daily_stopped_day TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS open_positions (
                     pos_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,7 +175,11 @@ class PaperLedger:
                     last_bar_ts TEXT NOT NULL,
                     breakout_level REAL NOT NULL,
                     vol_ratio REAL NOT NULL,
-                    why_tr TEXT NOT NULL
+                    why_tr TEXT NOT NULL,
+                    take_profit REAL DEFAULT NULL,
+                    exit_mode TEXT NOT NULL DEFAULT 'TRAIL_1H',
+                    trail_mult REAL NOT NULL DEFAULT 0.0,
+                    max_hold_hours INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS closed_trades (
                     trade_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,13 +210,32 @@ class PaperLedger:
                     open_count INTEGER NOT NULL
                 );
             """)
+            # Eski paper_bot.db şemaları için geriye dönük güvenli sütun göçü (mevcut işlemleri korur)
+            pos_cols = {r["name"] for r in con.execute("PRAGMA table_info(open_positions)").fetchall()}
+            for col_name, col_def in (
+                ("take_profit", "REAL DEFAULT NULL"),
+                ("exit_mode", "TEXT NOT NULL DEFAULT 'TRAIL_1H'"),
+                ("trail_mult", "REAL NOT NULL DEFAULT 0.0"),
+                ("max_hold_hours", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col_name not in pos_cols:
+                    con.execute(f"ALTER TABLE open_positions ADD COLUMN {col_name} {col_def}")
+            acc_cols = {r["name"] for r in con.execute("PRAGMA table_info(account)").fetchall()}
+            for col_name, col_def in (
+                ("day_key", "TEXT NOT NULL DEFAULT ''"),
+                ("day_start_equity", "REAL NOT NULL DEFAULT 0.0"),
+                ("daily_stopped_day", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col_name not in acc_cols:
+                    con.execute(f"ALTER TABLE account ADD COLUMN {col_name} {col_def}")
+
             row = con.execute("SELECT id FROM account WHERE id = 1").fetchone()
             if row is None:
                 now = datetime.now(timezone.utc).isoformat()
                 con.execute(
-                    "INSERT INTO account (id, start_equity, cash_equity, peak_mtm, max_dd_pct, created_at) "
-                    "VALUES (1, ?, ?, ?, 0.0, ?)",
-                    (start_equity, start_equity, start_equity, now),
+                    "INSERT INTO account (id, start_equity, cash_equity, peak_mtm, max_dd_pct, created_at, day_key, day_start_equity, daily_stopped_day) "
+                    "VALUES (1, ?, ?, ?, 0.0, ?, ?, ?, '')",
+                    (start_equity, start_equity, start_equity, now, now[:10], start_equity),
                 )
                 con.execute(
                     "INSERT OR REPLACE INTO equity_history (ts, cash_equity, mtm_equity, open_count) VALUES (?, ?, ?, 0)",
@@ -259,6 +295,27 @@ class PaperLedger:
         cash_eq = float(acc["cash_equity"])
         open_list = self.get_open_positions()
 
+        # Döngü UTC gün anahtarı (canlıda bugün, çevrimdışı testlerde en güncel mum günü)
+        today_key = now_iso[:10]
+        if signals:
+            today_key = signals[0].bar_close_ts[:10]
+        elif frames:
+            latest_ts = max(
+                (pd.Timestamp(df["ts"].iloc[-1]) + pd.Timedelta(cfg.timeframe) for df in frames.values() if df is not None and not df.empty),
+                default=None,
+            )
+            if latest_ts is not None:
+                today_key = latest_ts.strftime("%Y-%m-%d")
+
+        day_key = str(acc.get("day_key") or "")
+        day_start_eq = float(acc.get("day_start_equity") or 0.0)
+        daily_stopped_day = str(acc.get("daily_stopped_day") or "")
+        if day_key != today_key or day_start_eq <= 0.0:
+            day_key = today_key
+            day_start_eq = cash_eq
+            if daily_stopped_day != today_key:
+                daily_stopped_day = ""
+
         # ── 1) AÇIK POZİSYONLARI GÜNCELLE / KAPAT ───────────────────────────
         with self._conn() as con:
             for pos in open_list:
@@ -276,6 +333,21 @@ class PaperLedger:
                 ts = df["ts"]
                 a = calc_atr(h, l, c, cfg.atr_len)
 
+                # TRAIL_4H pozisyonları için tam kapanmış 4H mumlarından 4H ATR(14) tablosu
+                atr4_by_close: dict[pd.Timestamp, float] = {}
+                if pos.exit_mode == "TRAIL_4H":
+                    d4 = resample_complete_4h(df)
+                    if not d4.empty:
+                        a4_arr = calc_atr(
+                            d4["high"].to_numpy(dtype=float),
+                            d4["low"].to_numpy(dtype=float),
+                            d4["close"].to_numpy(dtype=float),
+                            cfg.atr_len,
+                        )
+                        for j in range(len(d4)):
+                            if not math.isnan(a4_arr[j]):
+                                atr4_by_close[pd.Timestamp(d4["ts"].iloc[j]) + pd.Timedelta("4h")] = float(a4_arr[j])
+
                 last_seen = pd.Timestamp(pos.last_bar_ts)
                 if last_seen.tzinfo is None:
                     last_seen = last_seen.tz_localize("UTC")
@@ -283,6 +355,7 @@ class PaperLedger:
                 if opened_dt.tzinfo is None:
                     opened_dt = opened_dt.tz_localize("UTC")
                 risk_dist = abs(pos.entry_price - pos.initial_sl)
+                eff_trail_mult = pos.trail_mult if pos.trail_mult > 0 else cfg.trail_mult
 
                 cur_sl = pos.current_sl
                 old_sl = pos.current_sl
@@ -297,7 +370,7 @@ class PaperLedger:
                 tf_delta = pd.Timedelta(cfg.timeframe)
                 for i in range(len(c)):
                     bar_close = pd.Timestamp(ts.iloc[i]) + tf_delta
-                    if bar_close <= last_seen or math.isnan(a[i]):
+                    if bar_close <= last_seen or (pos.exit_mode == "TRAIL_1H" and math.isnan(a[i])):
                         continue
                     new_last_bar = bar_close.isoformat()
 
@@ -307,6 +380,36 @@ class PaperLedger:
                         sign = 1.0 if pos.side == "LONG" else -1.0
                         funding_paid += pos.notional * fr * sign
 
+                    hours_held = (bar_close - opened_dt).total_seconds() / 3600.0
+
+                    # ── A) FIXED_TP MODU (V4_SWP_1H_SHORT, V4_S4_FLUSH_4H_LONG) ──
+                    if pos.exit_mode == "FIXED_TP":
+                        if pos.side == "LONG":
+                            if o[i] <= cur_sl:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(o[i]), new_last_bar, "STOP_LOSS"
+                                break
+                            if l[i] <= cur_sl:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, cur_sl, new_last_bar, "STOP_LOSS"
+                                break
+                            if pos.take_profit is not None and h[i] >= pos.take_profit:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(pos.take_profit), new_last_bar, "TAKE_PROFIT"
+                                break
+                        else:
+                            if o[i] >= cur_sl:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(o[i]), new_last_bar, "STOP_LOSS"
+                                break
+                            if h[i] >= cur_sl:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, cur_sl, new_last_bar, "STOP_LOSS"
+                                break
+                            if pos.take_profit is not None and l[i] <= pos.take_profit:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(pos.take_profit), new_last_bar, "TAKE_PROFIT"
+                                break
+                        if pos.max_hold_hours > 0 and hours_held >= pos.max_hold_hours:
+                            stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(c[i]), new_last_bar, "TIME_STOP"
+                            break
+                        continue
+
+                    # ── B) TRAIL_1H & TRAIL_4H MODLARI ──
                     # Gap-fill gerçekçiliği: açılış stopun ötesindeyse açılıştan dol
                     if pos.side == "LONG":
                         if o[i] <= cur_sl:
@@ -316,8 +419,14 @@ class PaperLedger:
                             stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
                             break
                         peak = max(peak, float(h[i]))
-                        cand_sl = max(cur_sl, peak - cfg.trail_mult * float(a[i]))
-                        cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
+                        if pos.exit_mode == "TRAIL_4H":
+                            a4_val = atr4_by_close.get(bar_close)
+                            if a4_val is not None:
+                                cand_sl = max(cur_sl, peak - eff_trail_mult * a4_val)
+                                cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
+                        else:
+                            cand_sl = max(cur_sl, peak - eff_trail_mult * float(a[i]))
+                            cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
                         cur_r = (float(c[i]) - pos.entry_price) / risk_dist if risk_dist > 0 else 0.0
                     else:
                         if o[i] >= cur_sl:
@@ -327,12 +436,22 @@ class PaperLedger:
                             stopped, exit_px_raw, exit_ts_str = True, cur_sl, new_last_bar
                             break
                         peak = min(peak, float(l[i]))
-                        cand_sl = min(cur_sl, peak + cfg.trail_mult * float(a[i]))
-                        cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
+                        if pos.exit_mode == "TRAIL_4H":
+                            a4_val = atr4_by_close.get(bar_close)
+                            if a4_val is not None:
+                                cand_sl = min(cur_sl, peak + eff_trail_mult * a4_val)
+                                cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
+                        else:
+                            cand_sl = min(cur_sl, peak + eff_trail_mult * float(a[i]))
+                            cur_sl = float(round_tick(Decimal(str(cand_sl)), tick)) if tick > 0 else cand_sl
                         cur_r = (pos.entry_price - float(c[i])) / risk_dist if risk_dist > 0 else 0.0
 
-                    # S1 v2.0 Ölü İşlem Kesici (Time-Stop): N bar sonra kâr < +0.5R ise slotu boşalt
-                    if cfg.time_stop_bars > 0:
+                    # Ölü İşlem Kesici (Time-Stop): N saat/bar sonra kâr < +0.5R ise slotu boşalt
+                    if pos.exit_mode == "TRAIL_4H":
+                        if pos.max_hold_hours > 0 and hours_held >= pos.max_hold_hours and cur_r < 0.5:
+                            stopped, exit_reason_override, exit_px_raw, exit_ts_str = True, "TIME_STOP", float(c[i]), new_last_bar
+                            break
+                    elif cfg.time_stop_bars > 0:
                         bars_held = int((bar_close - opened_dt) // tf_delta)
                         if bars_held >= cfg.time_stop_bars and cur_r < 0.5:
                             stopped = True
@@ -396,6 +515,21 @@ class PaperLedger:
                             "symbol": pos.symbol, "side": pos.side, "old_sl": old_sl, "new_sl": new_sl, "cur_r": round(cur_r, 2),
                         })
 
+            # Günlük zarar freni kontrolü (gece 00:00 UTC'ye kadar yeni işlem kilidi)
+            if (
+                self.daily_loss_cap_pct > 0.0
+                and day_start_eq > 0.0
+                and ((day_start_eq - cash_eq) / day_start_eq * 100.0) >= self.daily_loss_cap_pct
+            ):
+                if daily_stopped_day != today_key:
+                    daily_stopped_day = today_key
+                    self._log_event("PAPER_DAILY_CAP_HIT", {
+                        "day": today_key,
+                        "day_start_eq": round(day_start_eq, 4),
+                        "cash_eq": round(cash_eq, 4),
+                        "cap_pct": self.daily_loss_cap_pct,
+                    })
+
             # ── 2) YENİ SİNYALLERE OTOMATİK SANAL GİRİŞ (RankVOL + Portföy Risk/Kontrat Tavanı) ──
             cur_open = [PaperPos(**dict(r)) for r in con.execute("SELECT * FROM open_positions").fetchall()]
             open_syms = {p.symbol for p in cur_open}
@@ -403,6 +537,19 @@ class PaperLedger:
             open_notional = sum(p.notional for p in cur_open)
             risk_cap_usd = cash_eq * (self.max_total_risk_pct / 100.0) if self.max_total_risk_pct > 0 else 0.0
             notional_cap_usd = cash_eq * self.max_total_notional_lev if self.max_total_notional_lev > 0 else 0.0
+
+            # Coin başına günde maks 1 işlem kontrolü için bugün açılmış semboller
+            traded_today_syms: set[str] = set()
+            if self.one_per_coin_day:
+                for p in cur_open:
+                    if p.entry_ts[:10] == today_key:
+                        traded_today_syms.add(p.symbol)
+                rows_td = con.execute(
+                    "SELECT DISTINCT symbol FROM closed_trades WHERE substr(entry_ts, 1, 10) = ?",
+                    (today_key,),
+                ).fetchall()
+                for r in rows_td:
+                    traded_today_syms.add(str(r["symbol"]))
 
             # Aynı bar kapanışında zaten kapanmış veya daha önce girilmiş sembolleri kontrol et
             dyn_cfg = ScannerConfig(
@@ -415,15 +562,22 @@ class PaperLedger:
                 min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
                 time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
                 min_own_adx4=cfg.min_own_adx4, max_ext_atr=cfg.max_ext_atr, min_stop_pct=cfg.min_stop_pct,
+                engine_mode=cfg.engine_mode,
             )
 
             for sig in signals:
-                if sig.kind not in ("S1_BREAKOUT", "S2_MOMENTUM", "S3_FUNDING_SQUEEZE"):
+                if sig.kind not in ALLOWED_SIGNAL_KINDS:
                     continue
+                if self.daily_loss_cap_pct > 0.0 and daily_stopped_day == today_key:
+                    self._log_event("PAPER_SKIP_DAILY_CAP", {"symbol": sig.symbol, "side": sig.side, "day": today_key})
+                    break
                 if len(cur_open) >= self.max_concurrent:
                     self._log_event("PAPER_SKIP_CAP", {"symbol": sig.symbol, "side": sig.side, "cap": self.max_concurrent})
                     break
                 if sig.symbol in open_syms:
+                    continue
+                if self.one_per_coin_day and sig.symbol in traded_today_syms:
+                    self._log_event("PAPER_SKIP_COIN_DAY", {"symbol": sig.symbol, "side": sig.side, "day": today_key})
                     continue
                 if self.max_same_dir > 0:
                     risky_same_dir = sum(
@@ -469,13 +623,15 @@ class PaperLedger:
                 )
                 cur = con.execute(
                     "INSERT INTO open_positions (symbol, side, kind, entry_ts, entry_price, initial_sl, current_sl, "
-                    "peak, qty, notional, risk_usd, entry_fee, funding_paid, last_bar_ts, breakout_level, vol_ratio, why_tr) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?)",
+                    "peak, qty, notional, risk_usd, entry_fee, funding_paid, last_bar_ts, breakout_level, vol_ratio, why_tr, "
+                    "take_profit, exit_mode, trail_mult, max_hold_hours) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         sig.symbol, sig.side, sig.kind, sig.bar_close_ts,
                         round(entry_fill, 8), sig.initial_sl, sig.initial_sl,
                         init_peak, float(qty_d), round(cand_notional, 4), round(cand_risk, 4),
                         round(entry_fee, 4), sig.bar_close_ts, sig.breakout_level, sig.vol_ratio, sig.why_tr,
+                        sig.take_profit, sig.exit_mode, sig.trail_mult_override, sig.max_hold_hours,
                     ),
                 )
                 new_pos = PaperPos(
@@ -485,9 +641,12 @@ class PaperLedger:
                     qty=float(qty_d), notional=round(cand_notional, 4), risk_usd=round(cand_risk, 4),
                     entry_fee=round(entry_fee, 4), funding_paid=0.0, last_bar_ts=sig.bar_close_ts,
                     breakout_level=sig.breakout_level, vol_ratio=sig.vol_ratio, why_tr=sig.why_tr,
+                    take_profit=sig.take_profit, exit_mode=sig.exit_mode,
+                    trail_mult=sig.trail_mult_override, max_hold_hours=sig.max_hold_hours,
                 )
                 cur_open.append(new_pos)
                 open_syms.add(sig.symbol)
+                traded_today_syms.add(sig.symbol)
                 open_rem_risk += self.remaining_risk_usd(new_pos)
                 open_notional += new_pos.notional
                 opened.append(new_pos)
@@ -509,8 +668,8 @@ class PaperLedger:
             max_dd = max(float(acc["max_dd_pct"]), dd_pct)
 
             con.execute(
-                "UPDATE account SET cash_equity = ?, peak_mtm = ?, max_dd_pct = ? WHERE id = 1",
-                (round(cash_eq, 4), round(peak_mtm, 4), round(max_dd, 3)),
+                "UPDATE account SET cash_equity = ?, peak_mtm = ?, max_dd_pct = ?, day_key = ?, day_start_equity = ?, daily_stopped_day = ? WHERE id = 1",
+                (round(cash_eq, 4), round(peak_mtm, 4), round(max_dd, 3), day_key, round(day_start_eq, 4), daily_stopped_day),
             )
             con.execute(
                 "INSERT OR REPLACE INTO equity_history (ts, cash_equity, mtm_equity, open_count) VALUES (?, ?, ?, ?)",
@@ -585,5 +744,6 @@ class PaperLedger:
             "total_net_r": round(tot_r, 2),
             "total_fees": round(tot_fees, 2),
             "total_funding": round(tot_fund, 2),
+            "daily_stopped": bool(acc.get("daily_stopped_day") and acc.get("daily_stopped_day") == acc.get("day_key")),
             "created_at": acc["created_at"],
         }

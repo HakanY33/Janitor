@@ -67,12 +67,15 @@ def write_arena_dashboard(
         )
         for vp in vst_snapshot.get("positions", []):
             sls = vp.get("sl_orders") or []
+            tps = vp.get("tp_orders") or []
             if len(sls) == 1:
                 sl_badge = f"<span class='badge ok'>SL ✔ {sls[0]}</span>"
             elif len(sls) > 1:
                 sl_badge = f"<span class='badge warn'>ÇİFT SL ({len(sls)}): {sls}</span>"
             else:
                 sl_badge = "<span class='badge err'>SL EKSİK!</span>"
+            if tps:
+                sl_badge += f" <span class='badge ok'>TP ✔ {tps[0]}</span>"
             up = float(vp.get("unrealized_pnl", 0.0))
             vst_rows_html += (
                 f"<tr>"
@@ -190,7 +193,7 @@ def write_arena_dashboard(
 
 <div class="grid2">
   <div class="card" style="border-top:3px solid var(--grn);">
-    <h2>🟢 JANITOR (1H Donchian60 + 4H EMA50 + S3)</h2>
+    <h2>🟢 JANITOR v4.0 (Asimetrik: 4H Don20 L · 1H Sweep2R S · 4H PB S · S4 Flush L)</h2>
     <div class="kpis">
       <div class="kpi"><div class="lbl">MTM Kasa</div><div class="val">${jan_score['mtm_equity']:.2f} <span class="{_ret_cls(jan_score['return_pct'])}">({jan_score['return_pct']:+.1f}%)</span></div></div>
       <div class="kpi"><div class="lbl">Net R / PF</div><div class="val">{jan_score['total_net_r']:+.2f}R · PF {jan_score['profit_factor']}</div></div>
