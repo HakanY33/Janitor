@@ -38,30 +38,40 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
     base = pos.symbol.split("/", 1)[0].upper()
     tf_lbl = timeframe.upper()
     tv_int = "60" if timeframe == "1h" else "240"
-    if pos.kind == "S1_BREAKOUT":
-        setup_lbl = "Donchian60 Kırılım + Dual 4H + Hacim≥1.2×"
-    elif pos.kind == "S2_MOMENTUM":
-        setup_lbl = "Momentum V-Dönüş (3.5× Hacim Patlaması)"
-    else:
-        setup_lbl = "Funding Squeeze + Momentum"
+    setup_map = {
+        "S1_BREAKOUT": "Donchian60 Kırılım + Dual 4H + Hacim≥1.2×",
+        "S2_MOMENTUM": "Momentum V-Dönüş (3.5× Hacim Patlaması)",
+        "S3_FUNDING_SQUEEZE": "Funding Squeeze + Momentum",
+        "V4_SWP_1H_SHORT": "v4.0 1H Üst Likidite Süpürme Reddi (Sabit 2R TP)",
+        "V4_DON20_4H_LONG": "v4.0 4H Donchian20 Momentum LONG (4H Trail)",
+        "V4_PB_4H_SHORT": "v4.0 4H EMA20 Ayı Pullback Reddi (4H Trail)",
+        "V4_S4_FLUSH_4H_LONG": "v4.0 S4 Sistemik Panik Çöküşü LONG (Sabit 2R TP)",
+    }
+    setup_lbl = setup_map.get(pos.kind, pos.kind.replace("_", " "))
     stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0
+    tp_val = getattr(pos, "take_profit", None)
+    exit_line = (
+        f"🎯 Hedef (TP): `{tp_val}` (`+2.0R` doğrudan borsa emri · 48s sınır)"
+        if tp_val is not None and tp_val > 0
+        else "🛡️ Çıkış: Chandelier Trail"
+    )
     fund_line = f"\n• Funding: `{card.funding_rate:+.4f}%`" if (card and card.funding_rate is not None) else ""
     reg_line = card.regime_label if card else f"BTC 4H EMA50: {btc_regime}"
     tv = tradingview_url(pos.symbol, interval=tv_int)
 
     return (
-        f"{icon} *JANITOR PAPER | {pos.side}*\n"
+        f"{icon} *JANITOR v4.0 PAPER | {pos.side}*\n"
         f"*{base}USDT* · BingX Futures · {tf_lbl}\n"
         f"Setup: *{setup_lbl}*\n\n"
         f"📍 Entry: `{pos.entry_price}`\n"
         f"🛑 İlk Stop: `{pos.initial_sl}` (`-%{stop_pct:.2f}`)\n"
-        f"🛡️ Çıkış: Chandelier Trail\n"
+        f"{exit_line}\n"
         f"💼 Sanal Poz: `{pos.qty}` (~`${pos.notional:.1f}` | Risk `${pos.risk_usd:.2f}`)\n\n"
         f"*Neye göre?*\n"
-        f"• Kırılım seviyesi: `{pos.breakout_level}` üstü/altı kapanış\n"
+        f"• Referans seviye: `{pos.breakout_level}`\n"
         f"• Rejim: {reg_line}\n"
         f"• Hacim gücü (RankVOL): `{pos.vol_ratio:.2f}×` (20-bar ort.){fund_line}\n"
-        f"• İlk stop: `2.5×ATR` yapısal mesafe\n\n"
+        f"• Detay: {pos.why_tr}\n\n"
         f"Mum kapanışı: `{pos.entry_ts[:16].replace('T', ' ')} UTC`\n"
         f"[TradingView Grafiği]({tv})\n"
         f"_Paper simülasyon · gerçek para değil._"

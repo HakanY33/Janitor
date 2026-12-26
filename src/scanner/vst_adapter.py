@@ -36,6 +36,8 @@ class VstOrderResult:
     sl_price: float
     client_order_id: str
     leverage_used: int = 0
+    tp_order_id: str | None = None
+    tp_price: float | None = None
 
 
 def assert_sandbox_only(ex: ccxt.Exchange) -> None:
@@ -131,9 +133,26 @@ class BingxVstDemoAdapter:
         info = order.get("info") or {}
         raw_type = str(info.get("type") or order.get("type") or "").upper()
         norm_type = str(order.get("type") or "").upper()
+        if "TAKE_PROFIT" in raw_type or "TAKE_PROFIT" in norm_type:
+            return False
         is_stop = ("STOP" in raw_type) or ("STOP" in norm_type)
         oside = str(order.get("side") or "").lower()
         if not is_stop or oside != exit_side:
+            return False
+        if self.hedged:
+            order_ps = str(info.get("positionSide") or "").upper()
+            if order_ps and order_ps != pos_side.upper():
+                return False
+        return True
+
+    def _is_tp_order_for_pos(self, order: dict, exit_side: str, pos_side: str) -> bool:
+        """Açık pozisyonun TAKE_PROFIT_MARKET hedef emrini tanır (SL ile karışmaz)."""
+        info = order.get("info") or {}
+        raw_type = str(info.get("type") or order.get("type") or "").upper()
+        norm_type = str(order.get("type") or "").upper()
+        is_tp = ("TAKE_PROFIT" in raw_type) or ("TAKE_PROFIT" in norm_type)
+        oside = str(order.get("side") or "").lower()
+        if not is_tp or oside != exit_side:
             return False
         if self.hedged:
             order_ps = str(info.get("positionSide") or "").upper()
@@ -223,6 +242,25 @@ class BingxVstDemoAdapter:
             self.ex.create_order(card.symbol, "market", exit_side, qty_f, None, params=close_params)
             raise RuntimeError(f"VST SL emri kurulamadı ({card.symbol}), pozisyon acil kapatıldı: {exc}") from exc
 
+        # 3) Sabit hedefli v4.0 işlemlerinde TAKE_PROFIT_MARKET hedef emrini de doğrudan borsaya yaz
+        tp_id: str | None = None
+        tp_f: float | None = None
+        if card.take_profit is not None and card.take_profit > 0:
+            tp_f = float(round_tick(Decimal(str(card.take_profit)), meta.tick))
+            cid_tp = make_client_order_id(card.symbol, card.side, card.bar_close_ts, "t")
+            try:
+                tp_params = {
+                    **self._pos_side_params(card.side, closing=True),
+                    "stopPrice": tp_f,
+                    "workingType": "MARK_PRICE",
+                    "clientOrderId": cid_tp,
+                }
+                tp_ord = self.ex.create_order(card.symbol, "TAKE_PROFIT_MARKET", exit_side, qty_f, None, params=tp_params)
+                tp_id = str(tp_ord.get("id") or "")
+            except ccxt.BaseError:
+                # SL zaten kurulu olduğu için pozisyon güvende; sonraki döngüde sync_take_profit tekrar dener
+                tp_id = None
+
         return VstOrderResult(
             symbol=card.symbol,
             side=card.side,
@@ -233,6 +271,8 @@ class BingxVstDemoAdapter:
             sl_price=sl_f,
             client_order_id=cid_entry,
             leverage_used=eff_lev,
+            tp_order_id=tp_id,
+            tp_price=tp_f,
         )
 
     def update_stop_loss(
@@ -295,12 +335,44 @@ class BingxVstDemoAdapter:
         self.ex.create_order(symbol, "STOP_MARKET", exit_side, qty, None, params=sl_params)
         return True, sl_f
 
+    def sync_take_profit(
+        self,
+        symbol: str,
+        pos_side: str,
+        qty: float,
+        target_tp: float,
+        tick: Decimal,
+    ) -> tuple[bool, float]:
+        """Sabit hedefli açık VST pozisyonda tam 1 doğru TAKE_PROFIT_MARKET emri olduğunu doğrular."""
+        assert_sandbox_only(self.ex)
+        tp_f = float(round_tick(Decimal(str(target_tp)), tick))
+        tol = float(tick) * 1.5 if tick > 0 else max(abs(tp_f) * 1e-5, 1e-8)
+        exit_side = "sell" if pos_side == "LONG" else "buy"
+
+        open_orders = self.ex.fetch_open_orders(symbol)
+        matching_tps = [o for o in open_orders if self._is_tp_order_for_pos(o, exit_side, pos_side)]
+        if len(matching_tps) == 1:
+            cur_px = self._extract_stop_price(matching_tps[0])
+            if cur_px is not None and abs(cur_px - tp_f) <= tol:
+                return False, cur_px
+
+        for o in matching_tps:
+            self.ex.cancel_order(o["id"], symbol)
+
+        tp_params = {
+            **self._pos_side_params(pos_side, closing=True),
+            "stopPrice": tp_f,
+            "workingType": "MARK_PRICE",
+        }
+        self.ex.create_order(symbol, "TAKE_PROFIT_MARKET", exit_side, qty, None, params=tp_params)
+        return True, tp_f
+
     def close_position_market(self, symbol: str, pos_side: str, qty: float) -> str:
-        """TIME_STOP vb. kapanışlarda açık SL emirlerini temizleyip pozisyonu piyasa emriyle kapatır."""
+        """TIME_STOP vb. kapanışlarda açık SL ve TP emirlerini temizleyip pozisyonu piyasa emriyle kapatır."""
         assert_sandbox_only(self.ex)
         exit_side = "sell" if pos_side.upper() == "LONG" else "buy"
         for o in self.ex.fetch_open_orders(symbol):
-            if self._is_stop_order_for_pos(o, exit_side, pos_side):
+            if self._is_stop_order_for_pos(o, exit_side, pos_side) or self._is_tp_order_for_pos(o, exit_side, pos_side):
                 self.ex.cancel_order(o["id"], symbol)
         close_params = self._pos_side_params(pos_side.upper(), closing=True)
         ord_res = self.ex.create_order(symbol, "market", exit_side, qty, None, params=close_params)
@@ -319,12 +391,17 @@ class BingxVstDemoAdapter:
             upnl = float(p.get("unrealizedPnl") or 0.0)
             total_upnl += upnl
             sl_prices: list[float] = []
+            tp_prices: list[float] = []
             try:
                 for o in self.ex.fetch_open_orders(sym):
                     if self._is_stop_order_for_pos(o, exit_side, side):
                         px = self._extract_stop_price(o)
                         if px is not None:
                             sl_prices.append(px)
+                    elif self._is_tp_order_for_pos(o, exit_side, side):
+                        px = self._extract_stop_price(o)
+                        if px is not None:
+                            tp_prices.append(px)
             except ccxt.BaseError:
                 pass
             positions_out.append({
@@ -337,6 +414,7 @@ class BingxVstDemoAdapter:
                 "notional": float(p.get("notional") or 0.0),
                 "unrealized_pnl": round(upnl, 4),
                 "sl_orders": sl_prices,
+                "tp_orders": tp_prices,
             })
         return {
             "balance_vst": round(bal, 4),

@@ -141,9 +141,9 @@ def format_arena_daily_tg(jan_sc: dict, hawk_sc: dict, vst_snap: dict | None, bt
         if vst_snap else ""
     )
     return (
-        f"⚔️ *JANITOR vs RC HAWK — GÜNLÜK ARENA KARNESİ*\n"
+        f"⚔️ *JANITOR v4.0 vs RC HAWK — GÜNLÜK ARENA KARNESİ*\n"
         f"{leader} · BTC 4H: `{btc_regime}` (`${btc_close:,.1f}`)\n\n"
-        f"🟢 *JANITOR (1H Donchian60 + S3):*\n"
+        f"🟢 *JANITOR v4.0 (Asimetrik 4'lü Motor):*\n"
         f"• Kasa: `${jan_sc['start_equity']:.0f}` → *${jan_sc['mtm_equity']:.2f}* (`{jan_sc['return_pct']:+.2f}%`)\n"
         f"• İşlem: `{jan_sc['closed_count']}` (WR `%{jan_sc['win_rate_pct']}` · PF `{jan_sc['profit_factor']}` · `{jan_sc['total_net_r']:+.2f}R` · DD `%{jan_sc['max_dd_pct']}`)\n\n"
         f"🟠 *RC HAWK V4.0 (15m Wyckoff/OB/IFVG):*\n"
@@ -213,12 +213,15 @@ def main() -> int:
     ap.add_argument("--vst-demo", action="store_true", help="Janitor işlemlerini BingX VST Sandbox Demo hesabına aynala")
     ap.add_argument("--full-lev", action="store_true", help="BingX VST'de Cross + coinin maks kaldıracını (FullX) kullan")
     ap.add_argument("--equity", type=Decimal, default=Decimal("10"), help="Başlangıç sanal kasa (varsayılan: 10)")
-    ap.add_argument("--risk", type=Decimal, default=Decimal("2.0"), help="İşlem başına risk % (varsayılan: 2.0)")
+    ap.add_argument("--risk", type=Decimal, default=Decimal("1.0"), help="İşlem başına risk % (varsayılan: 1.0)")
     ap.add_argument("--max-lev", type=Decimal, default=Decimal("5"), help="Tek pozisyon kontrat tavanı (varsayılan: 5)")
     ap.add_argument("--max-pos", type=int, default=12, help="Güvenlik amaçlı üst pozisyon tavanı (varsayılan: 12)")
-    ap.add_argument("--max-same-dir", type=int, default=3, help="Janitor aynı yönde maks riskli (BE altı) pozisyon (varsayılan: 3)")
-    ap.add_argument("--max-total-risk", type=float, default=8.0, help="Janitor toplam açık kalan SL risk tavanı (% kasa, varsayılan: 8; BE üstü=0)")
+    ap.add_argument("--max-same-dir", type=int, default=6, help="Janitor aynı yönde maks riskli (BE altı) pozisyon (varsayılan: 6)")
+    ap.add_argument("--max-total-risk", type=float, default=10.0, help="Janitor toplam açık kalan SL risk tavanı (% kasa, varsayılan: 10; BE üstü=0)")
     ap.add_argument("--max-total-lev", type=float, default=12.0, help="Janitor toplam açık kontrat/kasa tavanı (×, varsayılan: 12)")
+    ap.add_argument("--engine", choices=("v4_asym", "v3_donchian"), default="v4_asym", help="Janitor motoru (varsayılan: v4_asym)")
+    ap.add_argument("--daily-loss-cap", type=float, default=6.0, help="Günlük zarar kilidi % (00:00 UTC'ye kadar yeni işlem durur, varsayılan: 6.0)")
+    ap.add_argument("--no-one-per-coin-day", action="store_true", help="Coin başına günde maks 1 işlem kısıtını kapat")
     ap.add_argument("--min-adx4", type=float, default=24.0, help="v3.0 Coin 4H ADX(14) alt eşiği (varsayılan: 24.0)")
     ap.add_argument("--max-ext-atr", type=float, default=1.25, help="v3.0 Kırılım kovalama üst sınırı ATR (varsayılan: 1.25)")
     ap.add_argument("--min-stop-pct", type=float, default=1.0, help="v3.0 Dar-stop komisyon kalkanı % (varsayılan: 1.0)")
@@ -275,12 +278,15 @@ def main() -> int:
         min_vol_ratio=1.2, enable_s3=False, time_stop_bars=24,
         enable_momentum=True,
         min_own_adx4=args.min_adx4, max_ext_atr=args.max_ext_atr, min_stop_pct=args.min_stop_pct,
+        engine_mode=args.engine,
     )
     jan_ledger = PaperLedger(
         PAPER_DB_FILE, PAPER_JSONL_FILE,
         start_equity=float(args.equity), max_concurrent=args.max_pos,
         max_total_risk_pct=args.max_total_risk, max_total_notional_lev=args.max_total_lev,
         max_same_dir=args.max_same_dir,
+        daily_loss_cap_pct=args.daily_loss_cap,
+        one_per_coin_day=not args.no_one_per_coin_day,
     )
     hawk_ledger = HawkLedger(HAWK_DB_FILE, HAWK_JSONL_FILE, start_equity=float(args.equity), max_concurrent=min(args.max_pos, 10))
     vst_adapter = BingxVstDemoAdapter() if args.vst_demo else None
@@ -302,7 +308,12 @@ def main() -> int:
         run_jan = force_janitor or (hour_key != last_jan_hour)
 
         if run_jan:
-            print(f"\n[ARENA]  === SAATLİK JANITOR v3.0 (1H DUAL_4H + ADX4>={jan_cfg.min_own_adx4:g} + NC<={jan_cfg.max_ext_atr:g} + MS>={jan_cfg.min_stop_pct:g}% + S2_MOM) + VST ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
+            eng_hdr = (
+                f"JANITOR v4.0 ASİMETRİK (4H_DON20_L + 1H_SWP2R_S + 4H_PB_S + 4H_S4_L | GünKilit %{args.daily_loss_cap:g})"
+                if jan_cfg.engine_mode == "v4_asym"
+                else f"JANITOR v3.0 (1H DUAL_4H + ADX4>={jan_cfg.min_own_adx4:g} + NC<={jan_cfg.max_ext_atr:g} + MS>={jan_cfg.min_stop_pct:g}% + S2_MOM)"
+            )
+            print(f"\n[ARENA]  === SAATLİK {eng_hdr} + VST ({now.strftime('%Y-%m-%d %H:%M UTC')}) ===", flush=True)
             res = run_scan(
                 ex, jan_cfg, top_n=args.jan_top, min_quote_vol=args.min_vol,
                 notify_tg=not args.no_telegram, include_tradfi=False,
