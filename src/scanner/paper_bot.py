@@ -25,14 +25,55 @@ from src.scanner.s1_donchian import (
     ScannerConfig,
     SignalCard,
     calc_atr,
+    round_down_step,
     round_tick,
     size_position,
 )
-from src.scanner.v4_asymmetric import V4_SIGNAL_KINDS, resample_complete_4h
+from src.scanner.v4_asymmetric import V4_SIGNAL_KINDS
+from src.scanner.v5_hybrid import V5_SIGNAL_KINDS, resample_complete_4h_from_tf
 
 DEFAULT_TAKER_FEE = Decimal("0.0005")  # BingX standart taker %0.05 (borsadan da alınabilir)
 DEFAULT_SLIP_BPS = Decimal("2")        # 2 bps aleyhte kayma
-ALLOWED_SIGNAL_KINDS = ("S1_BREAKOUT", "S2_MOMENTUM", "S3_FUNDING_SQUEEZE", *V4_SIGNAL_KINDS)
+BE_FEE_BUFFER_PCT = 0.0012             # TP1 sonrası maliyete çekerken %0.12 komisyon+kayma koruma tamponu
+ALLOWED_SIGNAL_KINDS = ("S1_BREAKOUT", "S2_MOMENTUM", "S3_FUNDING_SQUEEZE", *V4_SIGNAL_KINDS, *V5_SIGNAL_KINDS)
+
+
+def plan_ladder_tiers(
+    qty: float,
+    entry: float,
+    tp1: float | None,
+    tp2: float | None,
+    tp3: float | None,
+    meta: MarketMeta | None,
+) -> list[tuple[float, float, str]]:
+    """BingX min_cost ($2) kuralına göre 3 kademeli (50/25/25), 2 kademeli (50/50) veya tek parça (100% @ TP1) böler."""
+    if not tp1 or tp1 <= 0 or qty <= 0 or entry <= 0:
+        return []
+    min_cost = float(meta.min_cost) if (meta is not None and meta.min_cost > 0) else 2.0
+    min_qty = float(meta.min_qty) if (meta is not None and meta.min_qty > 0) else 0.0
+    step = meta.step if (meta is not None and meta.step > 0) else Decimal("0")
+    qty_d = Decimal(str(qty))
+
+    def _valid(q_f: float) -> bool:
+        return q_f > 0 and q_f >= min_qty and (q_f * entry) >= min_cost
+
+    # 1) 3 Parça: %50 TP1, %25 TP2, kalan %25 TP3
+    if tp2 and tp3 and step >= 0:
+        q1 = float(round_down_step(qty_d * Decimal("0.50"), step)) if step > 0 else qty * 0.50
+        q2 = float(round_down_step(qty_d * Decimal("0.25"), step)) if step > 0 else qty * 0.25
+        q3 = float(round_down_step(qty_d - Decimal(str(q1)) - Decimal(str(q2)), step)) if step > 0 else (qty - q1 - q2)
+        if _valid(q1) and _valid(q2) and _valid(q3):
+            return [(q1, tp1, "TP1"), (q2, tp2, "TP2"), (q3, tp3, "TP3")]
+
+    # 2) 2 Parça: %50 TP1, kalan %50 TP2
+    if tp2:
+        q1 = float(round_down_step(qty_d * Decimal("0.50"), step)) if step > 0 else qty * 0.50
+        q2 = float(round_down_step(qty_d - Decimal(str(q1)), step)) if step > 0 else (qty - q1)
+        if _valid(q1) and _valid(q2):
+            return [(q1, tp1, "TP1"), (q2, tp2, "TP2")]
+
+    # 3) Küçük pozisyon ($2-$4): %100 TP1 (1.5R) tek seferde kapanır
+    return [(qty, tp1, "TP1_FULL")]
 
 
 @dataclass
@@ -59,6 +100,13 @@ class PaperPos:
     exit_mode: str = "TRAIL_1H"
     trail_mult: float = 0.0
     max_hold_hours: int = 0
+    tp2: float | None = None
+    tp3: float | None = None
+    tp1_hit: int = 0
+    tp2_hit: int = 0
+    qty_initial: float = 0.0
+    realized_gross: float = 0.0
+    realized_fees: float = 0.0
 
 
 @dataclass
@@ -179,7 +227,14 @@ class PaperLedger:
                     take_profit REAL DEFAULT NULL,
                     exit_mode TEXT NOT NULL DEFAULT 'TRAIL_1H',
                     trail_mult REAL NOT NULL DEFAULT 0.0,
-                    max_hold_hours INTEGER NOT NULL DEFAULT 0
+                    max_hold_hours INTEGER NOT NULL DEFAULT 0,
+                    tp2 REAL DEFAULT NULL,
+                    tp3 REAL DEFAULT NULL,
+                    tp1_hit INTEGER NOT NULL DEFAULT 0,
+                    tp2_hit INTEGER NOT NULL DEFAULT 0,
+                    qty_initial REAL NOT NULL DEFAULT 0.0,
+                    realized_gross REAL NOT NULL DEFAULT 0.0,
+                    realized_fees REAL NOT NULL DEFAULT 0.0
                 );
                 CREATE TABLE IF NOT EXISTS closed_trades (
                     trade_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -217,6 +272,13 @@ class PaperLedger:
                 ("exit_mode", "TEXT NOT NULL DEFAULT 'TRAIL_1H'"),
                 ("trail_mult", "REAL NOT NULL DEFAULT 0.0"),
                 ("max_hold_hours", "INTEGER NOT NULL DEFAULT 0"),
+                ("tp2", "REAL DEFAULT NULL"),
+                ("tp3", "REAL DEFAULT NULL"),
+                ("tp1_hit", "INTEGER NOT NULL DEFAULT 0"),
+                ("tp2_hit", "INTEGER NOT NULL DEFAULT 0"),
+                ("qty_initial", "REAL NOT NULL DEFAULT 0.0"),
+                ("realized_gross", "REAL NOT NULL DEFAULT 0.0"),
+                ("realized_fees", "REAL NOT NULL DEFAULT 0.0"),
             ):
                 if col_name not in pos_cols:
                     con.execute(f"ALTER TABLE open_positions ADD COLUMN {col_name} {col_def}")
@@ -336,7 +398,8 @@ class PaperLedger:
                 # TRAIL_4H pozisyonları için tam kapanmış 4H mumlarından 4H ATR(14) tablosu
                 atr4_by_close: dict[pd.Timestamp, float] = {}
                 if pos.exit_mode == "TRAIL_4H":
-                    d4 = resample_complete_4h(df)
+                    tf_norm = "30min" if cfg.timeframe in ("30m", "30min") else cfg.timeframe
+                    d4 = resample_complete_4h_from_tf(df, tf=tf_norm)
                     if not d4.empty:
                         a4_arr = calc_atr(
                             d4["high"].to_numpy(dtype=float),
@@ -360,14 +423,26 @@ class PaperLedger:
                 cur_sl = pos.current_sl
                 old_sl = pos.current_sl
                 peak = pos.peak
+                cur_qty = pos.qty
+                init_qty = pos.qty_initial if pos.qty_initial > 0 else pos.qty
+                tp1_done = bool(pos.tp1_hit)
+                tp2_done = bool(pos.tp2_hit)
+                real_gross = pos.realized_gross
+                real_fees = pos.realized_fees
                 funding_paid = pos.funding_paid
                 stopped = False
                 exit_reason_override: str | None = None
                 exit_px_raw = cur_sl
                 exit_ts_str = pos.last_bar_ts
                 new_last_bar = pos.last_bar_ts
+                ladder_tiers = (
+                    plan_ladder_tiers(init_qty, pos.entry_price, pos.take_profit, pos.tp2, pos.tp3, meta)
+                    if pos.exit_mode == "LADDER_3TP"
+                    else []
+                )
 
-                tf_delta = pd.Timedelta(cfg.timeframe)
+                tf_norm_td = "30min" if cfg.timeframe in ("30m", "30min") else cfg.timeframe
+                tf_delta = pd.Timedelta(tf_norm_td)
                 for i in range(len(c)):
                     bar_close = pd.Timestamp(ts.iloc[i]) + tf_delta
                     if bar_close <= last_seen or (pos.exit_mode == "TRAIL_1H" and math.isnan(a[i])):
@@ -378,9 +453,66 @@ class PaperLedger:
                     if bar_close.hour in (0, 8, 16) and bar_close.minute == 0:
                         fr = funding_map.get(pos.symbol, 0.0)
                         sign = 1.0 if pos.side == "LONG" else -1.0
-                        funding_paid += pos.notional * fr * sign
+                        funding_paid += (cur_qty * float(c[i])) * fr * sign
 
                     hours_held = (bar_close - opened_dt).total_seconds() / 3600.0
+
+                    # ── A0) LADDER_3TP MODU (v5.0 1.5R %50+BE / 3.0R %25 / 4.5R %25) ──
+                    if pos.exit_mode == "LADDER_3TP":
+                        d_s = 1.0 if pos.side == "LONG" else -1.0
+                        sl_gap = (o[i] <= cur_sl) if pos.side == "LONG" else (o[i] >= cur_sl)
+                        sl_hit = (l[i] <= cur_sl) if pos.side == "LONG" else (h[i] >= cur_sl)
+                        if sl_gap or sl_hit:
+                            exit_px_raw = float(o[i]) if sl_gap else cur_sl
+                            exit_ts_str = new_last_bar
+                            exit_reason_override = "TP2_BE" if tp2_done else ("TP1_BE" if tp1_done else "STOP_LOSS")
+                            stopped = True
+                            break
+
+                        # Tek parçalı küçük pozisyon (<$4): 1.5R'de %100 kapanır
+                        if len(ladder_tiers) == 1:
+                            _, tp1_px, _ = ladder_tiers[0]
+                            t1_touch = (h[i] >= tp1_px) if pos.side == "LONG" else (l[i] <= tp1_px)
+                            if t1_touch:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, tp1_px, new_last_bar, "TAKE_PROFIT"
+                                break
+                        elif len(ladder_tiers) >= 2:
+                            q1, tp1_px, _ = ladder_tiers[0]
+                            q2, tp2_px, _ = ladder_tiers[1]
+                            t1_touch = (h[i] >= tp1_px) if pos.side == "LONG" else (l[i] <= tp1_px)
+                            t2_touch = (h[i] >= tp2_px) if pos.side == "LONG" else (l[i] <= tp2_px)
+
+                            if (not tp1_done) and t1_touch and q1 < cur_qty:
+                                fill_1 = self._apply_slip(tp1_px, pos.side, opening=False)
+                                real_gross += q1 * d_s * (fill_1 - pos.entry_price)
+                                real_fees += q1 * fill_1 * taker
+                                cur_qty = round(cur_qty - q1, 8)
+                                tp1_done = True
+                                raw_be = pos.entry_price * (1.0 + d_s * BE_FEE_BUFFER_PCT)
+                                be_rounded = float(round_tick(Decimal(str(raw_be)), tick)) if tick > 0 else raw_be
+                                cur_sl = max(cur_sl, be_rounded) if pos.side == "LONG" else min(cur_sl, be_rounded)
+
+                            if tp1_done and len(ladder_tiers) == 2 and t2_touch:
+                                stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, tp2_px, new_last_bar, "TP2_WIN"
+                                break
+
+                            if tp1_done and len(ladder_tiers) == 3:
+                                _, tp3_px, _ = ladder_tiers[2]
+                                t3_touch = (h[i] >= tp3_px) if pos.side == "LONG" else (l[i] <= tp3_px)
+                                if (not tp2_done) and t2_touch and q2 < cur_qty:
+                                    fill_2 = self._apply_slip(tp2_px, pos.side, opening=False)
+                                    real_gross += q2 * d_s * (fill_2 - pos.entry_price)
+                                    real_fees += q2 * fill_2 * taker
+                                    cur_qty = round(cur_qty - q2, 8)
+                                    tp2_done = True
+                                if tp2_done and t3_touch:
+                                    stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, tp3_px, new_last_bar, "TP3_WIN"
+                                    break
+
+                        if pos.max_hold_hours > 0 and hours_held >= pos.max_hold_hours:
+                            stopped, exit_px_raw, exit_ts_str, exit_reason_override = True, float(c[i]), new_last_bar, "TIME_STOP"
+                            break
+                        continue
 
                     # ── A) FIXED_TP MODU (V4_SWP_1H_SHORT, V4_S4_FLUSH_4H_LONG) ──
                     if pos.exit_mode == "FIXED_TP":
@@ -447,8 +579,8 @@ class PaperLedger:
                         cur_r = (pos.entry_price - float(c[i])) / risk_dist if risk_dist > 0 else 0.0
 
                     # Ölü İşlem Kesici (Time-Stop): N saat/bar sonra kâr < +0.5R ise slotu boşalt
-                    if pos.exit_mode == "TRAIL_4H":
-                        if pos.max_hold_hours > 0 and hours_held >= pos.max_hold_hours and cur_r < 0.5:
+                    if pos.max_hold_hours > 0:
+                        if hours_held >= pos.max_hold_hours and cur_r < 0.5:
                             stopped, exit_reason_override, exit_px_raw, exit_ts_str = True, "TIME_STOP", float(c[i]), new_last_bar
                             break
                     elif cfg.time_stop_bars > 0:
@@ -463,9 +595,10 @@ class PaperLedger:
                 if stopped:
                     exit_fill = self._apply_slip(exit_px_raw, pos.side, opening=False)
                     d_sign = 1.0 if pos.side == "LONG" else -1.0
-                    gross = pos.qty * d_sign * (exit_fill - pos.entry_price)
-                    exit_fee = pos.qty * exit_fill * taker
-                    total_fees = pos.entry_fee + exit_fee
+                    rem_gross = cur_qty * d_sign * (exit_fill - pos.entry_price)
+                    rem_fee = cur_qty * exit_fill * taker
+                    gross = real_gross + rem_gross
+                    total_fees = pos.entry_fee + real_fees + rem_fee
                     # Giriş komisyonu açılışta nakitten düşülmemişti, kapanışta toplam net nakde işlenir
                     net_pnl = gross - total_fees - funding_paid
                     net_r = (net_pnl / pos.risk_usd) if pos.risk_usd > 0 else 0.0
@@ -479,7 +612,7 @@ class PaperLedger:
                         (
                             pos.symbol, pos.side, pos.kind, pos.entry_ts, exit_ts_str,
                             pos.entry_price, round(exit_fill, 8), pos.initial_sl, cur_sl,
-                            pos.qty, pos.notional, pos.risk_usd,
+                            init_qty, round(init_qty * pos.entry_price, 4), pos.risk_usd,
                             round(gross, 4), round(total_fees, 4), round(funding_paid, 4),
                             round(net_pnl, 4), round(net_r, 3), reason, pos.why_tr,
                         ),
@@ -489,7 +622,7 @@ class PaperLedger:
                         trade_id=int(cur.lastrowid), symbol=pos.symbol, side=pos.side, kind=pos.kind,
                         entry_ts=pos.entry_ts, exit_ts=exit_ts_str, entry_price=pos.entry_price,
                         exit_price=round(exit_fill, 8), initial_sl=pos.initial_sl, final_sl=cur_sl,
-                        qty=pos.qty, notional=pos.notional, risk_usd=pos.risk_usd,
+                        qty=init_qty, notional=round(init_qty * pos.entry_price, 4), risk_usd=pos.risk_usd,
                         gross_pnl=round(gross, 4), fees=round(total_fees, 4), funding=round(funding_paid, 4),
                         net_pnl=round(net_pnl, 4), net_r=round(net_r, 3), reason=reason, why_tr=pos.why_tr,
                     )
@@ -501,9 +634,14 @@ class PaperLedger:
                     if not moved:
                         new_sl = old_sl
                     con.execute(
-                        "UPDATE open_positions SET current_sl = ?, peak = ?, funding_paid = ?, last_bar_ts = ? "
+                        "UPDATE open_positions SET current_sl = ?, peak = ?, qty = ?, notional = ?, "
+                        "tp1_hit = ?, tp2_hit = ?, realized_gross = ?, realized_fees = ?, funding_paid = ?, last_bar_ts = ? "
                         "WHERE pos_id = ?",
-                        (new_sl, peak, funding_paid, new_last_bar, pos.pos_id),
+                        (
+                            new_sl, peak, cur_qty, round(cur_qty * pos.entry_price, 4),
+                            int(tp1_done), int(tp2_done), round(real_gross, 6), round(real_fees, 6),
+                            funding_paid, new_last_bar, pos.pos_id,
+                        ),
                     )
                     if moved:
                         last_c = float(c[-1])
@@ -562,7 +700,7 @@ class PaperLedger:
                 min_vol_ratio=cfg.min_vol_ratio, enable_s3=cfg.enable_s3,
                 time_stop_bars=cfg.time_stop_bars, enable_momentum=cfg.enable_momentum,
                 min_own_adx4=cfg.min_own_adx4, max_ext_atr=cfg.max_ext_atr, min_stop_pct=cfg.min_stop_pct,
-                engine_mode=cfg.engine_mode,
+                engine_mode=cfg.engine_mode, max_floor_risk_pct=cfg.max_floor_risk_pct,
             )
 
             for sig in signals:
@@ -624,14 +762,15 @@ class PaperLedger:
                 cur = con.execute(
                     "INSERT INTO open_positions (symbol, side, kind, entry_ts, entry_price, initial_sl, current_sl, "
                     "peak, qty, notional, risk_usd, entry_fee, funding_paid, last_bar_ts, breakout_level, vol_ratio, why_tr, "
-                    "take_profit, exit_mode, trail_mult, max_hold_hours) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "take_profit, exit_mode, trail_mult, max_hold_hours, tp2, tp3, tp1_hit, tp2_hit, qty_initial, realized_gross, realized_fees) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0.0, 0.0)",
                     (
                         sig.symbol, sig.side, sig.kind, sig.bar_close_ts,
                         round(entry_fill, 8), sig.initial_sl, sig.initial_sl,
                         init_peak, float(qty_d), round(cand_notional, 4), round(cand_risk, 4),
                         round(entry_fee, 4), sig.bar_close_ts, sig.breakout_level, sig.vol_ratio, sig.why_tr,
                         sig.take_profit, sig.exit_mode, sig.trail_mult_override, sig.max_hold_hours,
+                        sig.tp2, sig.tp3, float(qty_d),
                     ),
                 )
                 new_pos = PaperPos(
@@ -643,6 +782,7 @@ class PaperLedger:
                     breakout_level=sig.breakout_level, vol_ratio=sig.vol_ratio, why_tr=sig.why_tr,
                     take_profit=sig.take_profit, exit_mode=sig.exit_mode,
                     trail_mult=sig.trail_mult_override, max_hold_hours=sig.max_hold_hours,
+                    tp2=sig.tp2, tp3=sig.tp3, qty_initial=float(qty_d),
                 )
                 cur_open.append(new_pos)
                 open_syms.add(sig.symbol)
@@ -660,7 +800,7 @@ class PaperLedger:
                     continue
                 last_px = float(df["close"].iloc[-1])
                 d_s = 1.0 if p.side == "LONG" else -1.0
-                unreal += p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
+                unreal += (p.realized_gross - p.realized_fees) + p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
 
             mtm_eq = cash_eq + unreal
             peak_mtm = max(float(acc["peak_mtm"]), mtm_eq)
@@ -698,7 +838,7 @@ class PaperLedger:
             if frames and p.symbol in frames and not frames[p.symbol].empty:
                 last_px = float(frames[p.symbol]["close"].iloc[-1])
                 d_s = 1.0 if p.side == "LONG" else -1.0
-                unreal += p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
+                unreal += (p.realized_gross - p.realized_fees) + p.qty * d_s * (last_px - p.entry_price) - p.entry_fee - p.funding_paid
 
         n = len(closed)
         wins = [t for t in closed if t.net_pnl > 0]

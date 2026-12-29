@@ -40,6 +40,7 @@ def write_arena_dashboard(
     jan_universe: int,
     hawk_universe: int,
     token_query: str = "",
+    leg_validator: list[dict] | None = None,
 ) -> Path:
     """Birleşik Janitor vs RC Hawk canlı Arena HTML panosunu üretir."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -95,10 +96,15 @@ def write_arena_dashboard(
     jan_open_rows = ""
     for p in jan_open:
         sym = html.escape(p.symbol.replace("/USDT:USDT", ""))
+        tp_badge = ""
+        if getattr(p, "tp2_hit", 0):
+            tp_badge = " <span class='badge ok'>TP2✔ BE</span>"
+        elif getattr(p, "tp1_hit", 0):
+            tp_badge = " <span class='badge ok'>TP1✔ BE</span>"
         jan_open_rows += (
             f"<tr><td><b>{sym}</b></td>"
             f"<td class='{'pos' if p.side=='LONG' else 'neg'}'>{p.side}</td>"
-            f"<td>{html.escape(p.kind)}</td><td>{p.entry_price}</td>"
+            f"<td>{html.escape(p.kind)}{tp_badge}</td><td>{p.entry_price}</td>"
             f"<td>{p.current_sl}</td><td>${p.notional:.1f}</td></tr>"
         )
     if not jan_open_rows:
@@ -193,7 +199,7 @@ def write_arena_dashboard(
 
 <div class="grid2">
   <div class="card" style="border-top:3px solid var(--grn);">
-    <h2>🟢 JANITOR v4.0 (Asimetrik: 4H Don20 L · 1H Sweep2R S · 4H PB S · S4 Flush L)</h2>
+    <h2>🟢 JANITOR v5.0 (30m Multi-Regime: Sweep30m 3-TP · Don40 L · 4H PB S · S4 Flush)</h2>
     <div class="kpis">
       <div class="kpi"><div class="lbl">MTM Kasa</div><div class="val">${jan_score['mtm_equity']:.2f} <span class="{_ret_cls(jan_score['return_pct'])}">({jan_score['return_pct']:+.1f}%)</span></div></div>
       <div class="kpi"><div class="lbl">Net R / PF</div><div class="val">{jan_score['total_net_r']:+.2f}R · PF {jan_score['profit_factor']}</div></div>
@@ -247,6 +253,23 @@ def write_arena_dashboard(
 </div>
 
 <div class="card">
+  <h3>🧪 Janitor Canlı Doğrulayıcı (Bacak Bazlı 14g / 30g / 90g Performans)</h3>
+  <table>
+    <thead><tr><th>Strateji Bacağı</th><th>Yön</th><th>İşlem</th><th>WR%</th><th>14g Ort R</th><th>30g Ort R</th><th>90g Ort R</th><th>Toplam R</th></tr></thead>
+    <tbody>{"".join(
+        f"<tr><td><b>{html.escape(str(r['kind']))}</b></td>"
+        f"<td class='{'pos' if r['side']=='LONG' else 'neg'}'>{html.escape(str(r['side']))}</td>"
+        f"<td>{r['count']}</td><td>%{r['win_rate_pct']}</td>"
+        f"<td class='{_ret_cls(r['exp_14d'])}'>{r['exp_14d']:+.3f}R</td>"
+        f"<td class='{_ret_cls(r['exp_30d'])}'>{r['exp_30d']:+.3f}R</td>"
+        f"<td class='{_ret_cls(r['exp_90d'])}'>{r['exp_90d']:+.3f}R</td>"
+        f"<td class='{_ret_cls(r['total_r'])}'>{r['total_r']:+.2f}R</td></tr>"
+        for r in (leg_validator or [])
+    ) or "<tr><td colspan='8' class='muted'>Henüz kapanmış bacak verisi yok — ilk kapanan işlemlerle dolar.</td></tr>"}</tbody>
+  </table>
+</div>
+
+<div class="card" style="margin-top:14px;">
   <h3>📦 Ham Veri Dışa Aktarma (AI Analizi İçin — Gemini / Claude / GPT)</h3>
   <div class="exports">
     <a class="btn" href="/api/summary{q}">JSON Özet</a>

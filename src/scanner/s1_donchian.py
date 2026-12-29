@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, ROUND_UP
 
 import numpy as np
 import pandas as pd
@@ -52,8 +52,10 @@ class ScannerConfig:
     min_own_adx4: float = 0.0      # Coin 4H ADX(14) alt eşiği (1H v3.0: 24.0)
     max_ext_atr: float = 0.0       # Kırılım kovalama üst sınırı (ATR cinsinden, 1H v3.0: 1.25)
     min_stop_pct: float = 0.0      # Dar-stop komisyon tuzağı alt sınırı (%, 1H v3.0: 1.0)
-    # Janitor v4.0 Asimetrik Motor seçici ("v3_donchian" | "v4_asym")
+    # Janitor motor seçici ("v3_donchian" | "v4_asym" | "v5_hybrid")
     engine_mode: str = "v3_donchian"
+    # Küçük kasa ($10) min_cost ($2) taban tamamlama üst risk sınırı (% kasa; 0 = kapalı, v5.0 = 2.5)
+    max_floor_risk_pct: Decimal = Decimal("0")
 
 
 @dataclass
@@ -78,9 +80,11 @@ class SignalCard:
     dist_to_breakout_pct: float
     why_tr: str
     take_profit: float | None = None
-    exit_mode: str = "TRAIL_1H"       # "TRAIL_1H" | "TRAIL_4H" | "FIXED_TP"
+    tp2: float | None = None
+    tp3: float | None = None
+    exit_mode: str = "TRAIL_1H"       # "TRAIL_1H" | "TRAIL_4H" | "FIXED_TP" | "LADDER_3TP"
     trail_mult_override: float = 0.0  # >0 ise cfg.trail_mult yerine pozisyon-özel trail çarpanı
-    max_hold_hours: int = 0           # >0 ise FIXED_TP sert zaman çıkışı / TRAIL ölü işlem kesici (saat)
+    max_hold_hours: int = 0           # >0 ise FIXED_TP/LADDER sert zaman çıkışı / TRAIL ölü işlem kesici (saat)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -174,6 +178,12 @@ def round_down_step(value: Decimal, step: Decimal) -> Decimal:
     return (value / step).to_integral_value(rounding=ROUND_DOWN) * step
 
 
+def round_up_step(value: Decimal, step: Decimal) -> Decimal:
+    if step <= 0:
+        return value
+    return (value / step).to_integral_value(rounding=ROUND_UP) * step
+
+
 def round_tick(value: Decimal, tick: Decimal) -> Decimal:
     if tick <= 0:
         return value
@@ -205,6 +215,23 @@ def size_position(
     qty = round_down_step(min(raw_qty, max_qty), meta.step)
     notional = qty * ent_d
     actual_risk = qty * stop_dist
+
+    # Küçük kasa ($10) korumalı min_cost tamamlama: notional < min_cost kaldığında,
+    # borsanın min emir tutarına yükseltmek tek işlem riskini max_floor_risk_pct içinde tutuyorsa tamamla!
+    if (
+        cfg.max_floor_risk_pct > 0
+        and (qty < meta.min_qty or notional < meta.min_cost)
+    ):
+        need_qty_cost = (meta.min_cost * Decimal("1.02")) / ent_d if meta.min_cost > 0 else Decimal("0")
+        floor_qty = round_up_step(max(meta.min_qty, need_qty_cost), meta.step)
+        floor_notional = floor_qty * ent_d
+        floor_risk = floor_qty * stop_dist
+        max_allowed_risk = cfg.equity * cfg.max_floor_risk_pct / Decimal("100")
+        if floor_qty <= max_qty and floor_risk <= max_allowed_risk:
+            qty = floor_qty
+            notional = floor_notional
+            actual_risk = floor_risk
+
     margin = notional / cfg.max_lev if cfg.max_lev > 0 else notional
     ok = (qty > 0) and (qty >= meta.min_qty) and (notional >= meta.min_cost)
     return qty, notional, actual_risk, margin, ok
