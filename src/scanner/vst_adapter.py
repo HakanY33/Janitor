@@ -18,6 +18,7 @@ from decimal import Decimal
 import ccxt
 
 from src.scanner.notify import load_dotenv
+from src.scanner.paper_bot import plan_ladder_tiers
 from src.scanner.s1_donchian import MarketMeta, ScannerConfig, SignalCard, round_tick, size_position
 
 
@@ -242,10 +243,28 @@ class BingxVstDemoAdapter:
             self.ex.create_order(card.symbol, "market", exit_side, qty_f, None, params=close_params)
             raise RuntimeError(f"VST SL emri kurulamadı ({card.symbol}), pozisyon acil kapatıldı: {exc}") from exc
 
-        # 3) Sabit hedefli v4.0 işlemlerinde TAKE_PROFIT_MARKET hedef emrini de doğrudan borsaya yaz
+        # 3) Sabit hedefli (FIXED_TP) veya 3 kademeli (LADDER_3TP) işlemlerde TAKE_PROFIT_MARKET emirlerini doğrudan borsaya yaz
         tp_id: str | None = None
         tp_f: float | None = None
-        if card.take_profit is not None and card.take_profit > 0:
+        if card.exit_mode == "LADDER_3TP" and card.take_profit is not None and card.take_profit > 0:
+            tiers = plan_ladder_tiers(qty_f, fill_px, card.take_profit, card.tp2, card.tp3, meta)
+            for idx_t, (t_qty, t_px, t_lbl) in enumerate(tiers, 1):
+                t_px_r = float(round_tick(Decimal(str(t_px)), meta.tick))
+                cid_tp = make_client_order_id(card.symbol, card.side, card.bar_close_ts, f"t{idx_t}")
+                try:
+                    tp_params = {
+                        **self._pos_side_params(card.side, closing=True),
+                        "stopPrice": t_px_r,
+                        "workingType": "MARK_PRICE",
+                        "clientOrderId": cid_tp,
+                    }
+                    tp_ord = self.ex.create_order(card.symbol, "TAKE_PROFIT_MARKET", exit_side, t_qty, None, params=tp_params)
+                    if tp_id is None:
+                        tp_id = str(tp_ord.get("id") or "")
+                        tp_f = t_px_r
+                except ccxt.BaseError:
+                    pass
+        elif card.take_profit is not None and card.take_profit > 0:
             tp_f = float(round_tick(Decimal(str(card.take_profit)), meta.tick))
             cid_tp = make_client_order_id(card.symbol, card.side, card.bar_close_ts, "t")
             try:
@@ -321,7 +340,9 @@ class BingxVstDemoAdapter:
         matching_stops = [o for o in open_orders if self._is_stop_order_for_pos(o, exit_side, pos_side)]
         if len(matching_stops) == 1:
             cur_px = self._extract_stop_price(matching_stops[0])
-            if cur_px is not None and abs(cur_px - sl_f) <= tol:
+            ord_amt = matching_stops[0].get("amount")
+            amt_ok = (ord_amt is None) or (abs(float(ord_amt) - qty) <= max(qty * 0.02, 1e-8))
+            if cur_px is not None and abs(cur_px - sl_f) <= tol and amt_ok:
                 return False, cur_px
 
         for o in matching_stops:
@@ -359,6 +380,32 @@ class BingxVstDemoAdapter:
         for o in matching_tps:
             self.ex.cancel_order(o["id"], symbol)
 
+        tp_params = {
+            **self._pos_side_params(pos_side, closing=True),
+            "stopPrice": tp_f,
+            "workingType": "MARK_PRICE",
+        }
+        self.ex.create_order(symbol, "TAKE_PROFIT_MARKET", exit_side, qty, None, params=tp_params)
+        return True, tp_f
+
+    def ensure_ladder_tp_present(
+        self,
+        symbol: str,
+        pos_side: str,
+        qty: float,
+        fallback_tp: float,
+        tick: Decimal,
+    ) -> tuple[bool, float]:
+        """LADDER_3TP pozisyonda çoklu TP emirlerine dokunmaz; yalnızca hiç TP emri kalmamışsa sıradaki hedefi kurar."""
+        assert_sandbox_only(self.ex)
+        exit_side = "sell" if pos_side == "LONG" else "buy"
+        open_orders = self.ex.fetch_open_orders(symbol)
+        matching_tps = [o for o in open_orders if self._is_tp_order_for_pos(o, exit_side, pos_side)]
+        if matching_tps:
+            px = self._extract_stop_price(matching_tps[0])
+            return False, float(px if px is not None else fallback_tp)
+
+        tp_f = float(round_tick(Decimal(str(fallback_tp)), tick))
         tp_params = {
             **self._pos_side_params(pos_side, closing=True),
             "stopPrice": tp_f,

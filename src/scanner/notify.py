@@ -37,7 +37,7 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
     icon = "🟢" if pos.side == "LONG" else "🔴"
     base = pos.symbol.split("/", 1)[0].upper()
     tf_lbl = timeframe.upper()
-    tv_int = "60" if timeframe == "1h" else "240"
+    tv_int = "30" if timeframe in ("30m", "30min") else ("60" if timeframe == "1h" else "240")
     setup_map = {
         "S1_BREAKOUT": "Donchian60 Kırılım + Dual 4H + Hacim≥1.2×",
         "S2_MOMENTUM": "Momentum V-Dönüş (3.5× Hacim Patlaması)",
@@ -46,21 +46,31 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
         "V4_DON20_4H_LONG": "v4.0 4H Donchian20 Momentum LONG (4H Trail)",
         "V4_PB_4H_SHORT": "v4.0 4H EMA20 Ayı Pullback Reddi (4H Trail)",
         "V4_S4_FLUSH_4H_LONG": "v4.0 S4 Sistemik Panik Çöküşü LONG (Sabit 2R TP)",
+        "V5_SWP_30M_SHORT": "v5.0 30M Üst Likidite Süpürme Reddi + 24s Kalkan (3 Kademeli TP)",
+        "V5_DON40_30M_LONG": "v5.0 30M Donchian40 Momentum LONG + 24s Kalkan (Trail)",
+        "V5_PB_4H_SHORT": "v5.0 4H EMA20 Ayı Pullback Reddi (4H Trail)",
+        "V5_S4_FLUSH_4H_LONG": "v5.0 S4 Sistemik Panik Çöküşü LONG (3 Kademeli TP)",
     }
     setup_lbl = setup_map.get(pos.kind, pos.kind.replace("_", " "))
     stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0
     tp_val = getattr(pos, "take_profit", None)
-    exit_line = (
-        f"🎯 Hedef (TP): `{tp_val}` (`+2.0R` doğrudan borsa emri · 48s sınır)"
-        if tp_val is not None and tp_val > 0
-        else "🛡️ Çıkış: Chandelier Trail"
-    )
+    tp2_val = getattr(pos, "tp2", None)
+    tp3_val = getattr(pos, "tp3", None)
+    if getattr(pos, "exit_mode", "") == "LADDER_3TP" and tp_val and tp2_val and tp3_val:
+        exit_line = (
+            f"🎯 TP1 (1.5R %50+BE): `{tp_val}`\n"
+            f"🎯 TP2 (3.0R %25): `{tp2_val}` · TP3 (4.5R %25): `{tp3_val}`"
+        )
+    elif tp_val is not None and tp_val > 0:
+        exit_line = f"🎯 Hedef (TP): `{tp_val}` (`+2.0R` doğrudan borsa emri · 48s sınır)"
+    else:
+        exit_line = "🛡️ Çıkış: Chandelier Trail"
     fund_line = f"\n• Funding: `{card.funding_rate:+.4f}%`" if (card and card.funding_rate is not None) else ""
     reg_line = card.regime_label if card else f"BTC 4H EMA50: {btc_regime}"
     tv = tradingview_url(pos.symbol, interval=tv_int)
 
     return (
-        f"{icon} *JANITOR v4.0 PAPER | {pos.side}*\n"
+        f"{icon} *JANITOR v5.0 PAPER | {pos.side}*\n"
         f"*{base}USDT* · BingX Futures · {tf_lbl}\n"
         f"Setup: *{setup_lbl}*\n\n"
         f"📍 Entry: `{pos.entry_price}`\n"
