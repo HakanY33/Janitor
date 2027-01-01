@@ -30,7 +30,7 @@ from src.scanner.s1_donchian import (
     size_position,
 )
 from src.scanner.v4_asymmetric import V4_SIGNAL_KINDS
-from src.scanner.v5_hybrid import V5_SIGNAL_KINDS, resample_complete_4h_from_tf
+from src.scanner.v5_hybrid import V5_SIGNAL_KINDS, canonical_underlying, resample_complete_4h_from_tf
 
 DEFAULT_TAKER_FEE = Decimal("0.0005")  # BingX standart taker %0.05 (borsadan da alınabilir)
 DEFAULT_SLIP_BPS = Decimal("2")        # 2 bps aleyhte kayma
@@ -45,8 +45,10 @@ def plan_ladder_tiers(
     tp2: float | None,
     tp3: float | None,
     meta: MarketMeta | None,
+    *,
+    single_fallback_tp: float | None = None,
 ) -> list[tuple[float, float, str]]:
-    """BingX min_cost ($2) kuralına göre 3 kademeli (50/25/25), 2 kademeli (50/50) veya tek parça (100% @ TP1) böler."""
+    """BingX min_cost ($2) kuralına göre 3 kademeli (50/25/25), 2 kademeli (50/50) veya tek parça böler."""
     if not tp1 or tp1 <= 0 or qty <= 0 or entry <= 0:
         return []
     min_cost = float(meta.min_cost) if (meta is not None and meta.min_cost > 0) else 2.0
@@ -72,8 +74,9 @@ def plan_ladder_tiers(
         if _valid(q1) and _valid(q2):
             return [(q1, tp1, "TP1"), (q2, tp2, "TP2")]
 
-    # 3) Küçük pozisyon ($2-$4): %100 TP1 (1.5R) tek seferde kapanır
-    return [(qty, tp1, "TP1_FULL")]
+    # 3) Küçük pozisyon ($2-$4): bölünemiyorsa 2.25R orta hedef (veya tp1) tek seferde kapanır
+    full_tp = single_fallback_tp if (single_fallback_tp is not None and single_fallback_tp > 0) else tp1
+    return [(qty, full_tp, "TP1_FULL")]
 
 
 @dataclass
@@ -435,8 +438,15 @@ class PaperLedger:
                 exit_px_raw = cur_sl
                 exit_ts_str = pos.last_bar_ts
                 new_last_bar = pos.last_bar_ts
+                mid_fb = None
+                if pos.take_profit and pos.tp2:
+                    raw_mid = (pos.take_profit + pos.tp2) / 2.0
+                    mid_fb = float(round_tick(Decimal(str(raw_mid)), tick)) if tick > 0 else raw_mid
                 ladder_tiers = (
-                    plan_ladder_tiers(init_qty, pos.entry_price, pos.take_profit, pos.tp2, pos.tp3, meta)
+                    plan_ladder_tiers(
+                        init_qty, pos.entry_price, pos.take_profit, pos.tp2, pos.tp3, meta,
+                        single_fallback_tp=mid_fb,
+                    )
                     if pos.exit_mode == "LADDER_3TP"
                     else []
                 )
@@ -671,6 +681,7 @@ class PaperLedger:
             # ── 2) YENİ SİNYALLERE OTOMATİK SANAL GİRİŞ (RankVOL + Portföy Risk/Kontrat Tavanı) ──
             cur_open = [PaperPos(**dict(r)) for r in con.execute("SELECT * FROM open_positions").fetchall()]
             open_syms = {p.symbol for p in cur_open}
+            open_underlyings = {canonical_underlying(p.symbol) for p in cur_open}
             open_rem_risk = sum(self.remaining_risk_usd(p) for p in cur_open)
             open_notional = sum(p.notional for p in cur_open)
             risk_cap_usd = cash_eq * (self.max_total_risk_pct / 100.0) if self.max_total_risk_pct > 0 else 0.0
@@ -713,6 +724,10 @@ class PaperLedger:
                     self._log_event("PAPER_SKIP_CAP", {"symbol": sig.symbol, "side": sig.side, "cap": self.max_concurrent})
                     break
                 if sig.symbol in open_syms:
+                    continue
+                cand_under = canonical_underlying(sig.symbol)
+                if cand_under in open_underlyings:
+                    self._log_event("PAPER_SKIP_DUP_ASSET", {"symbol": sig.symbol, "underlying": cand_under})
                     continue
                 if self.one_per_coin_day and sig.symbol in traded_today_syms:
                     self._log_event("PAPER_SKIP_COIN_DAY", {"symbol": sig.symbol, "side": sig.side, "day": today_key})
@@ -786,6 +801,7 @@ class PaperLedger:
                 )
                 cur_open.append(new_pos)
                 open_syms.add(sig.symbol)
+                open_underlyings.add(cand_under)
                 traded_today_syms.add(sig.symbol)
                 open_rem_risk += self.remaining_risk_usd(new_pos)
                 open_notional += new_pos.notional

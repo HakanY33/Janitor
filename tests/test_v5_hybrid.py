@@ -15,7 +15,9 @@ from src.scanner.paper_bot import PaperLedger, plan_ladder_tiers
 from src.scanner.s1_donchian import MarketMeta, ScannerConfig, SignalCard, size_position
 from src.scanner.v5_hybrid import (
     apply_24h_stop_shield,
+    canonical_underlying,
     compute_leg_validator_stats,
+    compute_market_72h_median,
     evaluate_v5_symbol,
 )
 from src.scanner.vst_adapter import BingxVstDemoAdapter
@@ -110,24 +112,76 @@ def test_v5_swp_30m_short_24h_shield_and_zero_lag_regime_flip():
     sigs_bull, _ = evaluate_v5_symbol("ETH/USDT:USDT", df, _make_btc_4h(bull=True), META, cfg)
     assert sigs_bull == []
 
+    # v5.1 Dip Shortlama Koruması: piyasa 72s <= -%3 aşırı satımdayken SHORT engellenmeli!
+    sigs_oversold_mkt, _ = evaluate_v5_symbol(
+        "ETH/USDT:USDT", df, _make_btc_4h(bull=False), META, cfg, market_72h_median=-0.045,
+    )
+    assert sigs_oversold_mkt == []
 
-# ── 3) V5_DON40_30M_LONG (DUAL 4H BULL + 4H ADX>=24) ─────────────────────────
+
+# ── 3) V5_DON40_30M_LONG (DUAL 4H BULL + 4H ADX>=24 + Temiz 2.5×ATR + LADDER_3TP) ──
 
 def test_v5_don40_30m_long_triggers_in_dual_bull():
     df = _make_30m_series(n=560, base_px=100.0, drift=0.05)
+    # 20 bar önce derin bir 24s dip (123.5) koyalım ki v5.1'in 24s dip şişirmesini yapmadığını kanıtlayalım
+    df.loc[df.index[-20], "low"] = float(df["close"].iloc[-1]) - 3.8
     df.loc[df.index[-1], "volume"] = 260.0
     df.loc[df.index[-1], "high"] = float(df["high"].iloc[-1]) + 0.9
     df.loc[df.index[-1], "close"] = float(df["close"].iloc[-1]) + 0.7
 
     cfg = ScannerConfig(
-        timeframe="30m", equity=Decimal("20"), risk_pct=Decimal("1.0"), max_lev=Decimal("5"),
-        engine_mode="v5_hybrid", max_floor_risk_pct=Decimal("2.5"),
+        timeframe="30m", equity=Decimal("10"), risk_pct=Decimal("1.0"), max_lev=Decimal("5"),
+        engine_mode="v5_hybrid", max_floor_risk_pct=Decimal("1.35"),
     )
     sigs, _ = evaluate_v5_symbol("SOL/USDT:USDT", df, _make_btc_4h(bull=True), META, cfg)
     assert len(sigs) == 1
-    assert sigs[0].kind == "V5_DON40_30M_LONG"
-    assert sigs[0].side == "LONG"
-    assert sigs[0].min_order_ok is True
+    s = sigs[0]
+    assert s.kind == "V5_DON40_30M_LONG"
+    assert s.side == "LONG"
+    assert s.exit_mode == "LADDER_3TP"
+    assert s.stop_pct <= 4.8
+    assert s.take_profit is not None and s.tp2 is not None and s.tp3 is not None
+    assert s.take_profit < s.tp2 < s.tp3
+    assert s.min_order_ok is True
+
+
+# ── 3B) V5_TEPKI_30M_LONG (Sistemik 72s Piyasa <= -%5 + Coin <= -%15 Dip Sweep) ─
+
+def test_v5_tepki_30m_long_requires_systemic_72h_drop_and_blocks_green_market_rugs():
+    # Son 72 saatte (144 bar) -%20 düşen coin + son barda 20-bar dip likidite süpürmesi & yeşil kapanış
+    df = _make_30m_series(n=220, base_px=100.0, drift=-0.13)
+    lo20_prev = float(df["low"].iloc[-21:-1].min())
+    df.loc[df.index[-1], "open"] = lo20_prev + 0.05
+    df.loc[df.index[-1], "low"] = lo20_prev - 0.35
+    df.loc[df.index[-1], "close"] = lo20_prev + 0.35
+    df.loc[df.index[-1], "high"] = lo20_prev + 0.55
+
+    cfg = ScannerConfig(
+        timeframe="30m", equity=Decimal("10"), risk_pct=Decimal("1.0"), max_lev=Decimal("5"),
+        engine_mode="v5_hybrid", max_floor_risk_pct=Decimal("1.35"),
+    )
+
+    # Piyasa artıdayken (+%1.4) tek başına -%20 düşen coine (unlock/rug) ASLA tepki long açmamalı!
+    sigs_green, _ = evaluate_v5_symbol(
+        "FRAX/USDT:USDT", df, _make_btc_4h(bull=False), META, cfg, market_72h_median=0.014,
+    )
+    assert sigs_green == []
+
+    # Piyasa genel satış dalgasındayken (72s medyan = -%7.5 <= -%5.0) V5_TEPKI_30M_LONG tetiklenmeli!
+    sigs_sys, _ = evaluate_v5_symbol(
+        "AVNT/USDT:USDT", df, _make_btc_4h(bull=False), META, cfg, market_72h_median=-0.075,
+    )
+    assert len(sigs_sys) == 1
+    assert sigs_sys[0].kind == "V5_TEPKI_30M_LONG"
+    assert sigs_sys[0].side == "LONG"
+    assert sigs_sys[0].exit_mode == "LADDER_3TP"
+    assert sigs_sys[0].stop_pct <= 5.0
+
+    # compute_market_72h_median nedensel medyan kontrolü
+    frames = {f"C{i}/USDT:USDT": _make_30m_series(n=160, base_px=100.0, drift=-0.05) for i in range(16)}
+    med, cnt = compute_market_72h_median(frames, tf="30min", min_symbols=15)
+    assert cnt == 16
+    assert med < -0.06
 
 
 # ── 4) PaperLedger 3-Kademeli TP (50% @ 1.5R + BE / 25% @ 3R / 25% @ 4.5R) ───
@@ -214,11 +268,62 @@ def test_paper_ladder_3tp_partial_be_and_full_tp3(tmp_path: Path):
     assert "V5_SWP_30M_SHORT" in html_txt
 
 
-def test_small_notional_ladder_falls_back_to_single_15r_tp():
-    # $2.5 kontrat (< $4.0) -> BingX $2 min_cost altına bölünemeyeceği için tek parça %100 TP1 (1.5R)!
-    tiers = plan_ladder_tiers(0.025, 100.0, 94.0, 88.0, 82.0, META)
-    assert len(tiers) == 1
-    assert tiers[0] == (0.025, 94.0, "TP1_FULL")
+def test_small_notional_ladder_falls_back_to_single_225r_in_ledger_and_dup_underlying_blocked(tmp_path: Path):
+    # Varsayılan geriye dönük uyumluluk: single_fallback_tp verilmezse TP1 döner
+    tiers_def = plan_ladder_tiers(0.025, 100.0, 94.0, 88.0, 82.0, META)
+    assert tiers_def == [(0.025, 94.0, "TP1_FULL")]
+
+    # v5.1 2.25R orta hedef verildiğinde (<$4 kontrat): (94 + 88)/2 = 91.0 (2.25R!)
+    tiers_mid = plan_ladder_tiers(0.025, 100.0, 94.0, 88.0, 82.0, META, single_fallback_tp=91.0)
+    assert tiers_mid == [(0.025, 91.0, "TP1_FULL")]
+
+    # Dayanak varlık tekilleştirme kontrolü (XAUT == PAXG -> GOLD_XAU, 1000PEPE -> PEPE)
+    assert canonical_underlying("XAUT/USDT:USDT") == "GOLD_XAU"
+    assert canonical_underlying("PAXG/USDT:USDT") == "GOLD_XAU"
+    assert canonical_underlying("1000PEPE/USDT:USDT") == "PEPE"
+
+    # $10 küçük kasada (<$4 pozisyon) XAUT açıldığında PAXG çift altın olarak engellenmeli
+    # ve XAUT yalnızca 1.5R (94.0) değil 2.25R (91.0) görüldüğünde kapanmalı (+2.1R+ net)!
+    led = PaperLedger(tmp_path / "sm.db", tmp_path / "sm.jsonl", start_equity=10.0)
+    cfg = ScannerConfig(
+        timeframe="30m", equity=Decimal("10"), risk_pct=Decimal("1.0"), max_lev=Decimal("5"),
+        engine_mode="v5_hybrid", max_floor_risk_pct=Decimal("1.35"),
+    )
+    sig_xaut = SignalCard(
+        symbol="XAUT/USDT:USDT", side="SHORT", kind="V5_SWP_30M_SHORT",
+        bar_close_ts="2026-12-31T12:00:00+00:00",
+        entry=100.0, initial_sl=104.0, stop_pct=4.0, breakout_level=103.0,
+        atr=1.5, vol_ratio=1.8, funding_rate=0.0, regime_label="BEAR",
+        risk_usd=0.10, qty=0.03, notional=3.0, margin_at_max_lev=0.6,
+        min_order_ok=True, dist_to_breakout_pct=0.0, why_tr="test",
+        take_profit=94.0, tp2=88.0, tp3=82.0, exit_mode="LADDER_3TP", max_hold_hours=48,
+    )
+    sig_paxg = SignalCard(**{**sig_xaut.to_dict(), "symbol": "PAXG/USDT:USDT"})
+    t0 = pd.date_range("2026-12-31 11:30:00", periods=3, freq="30min", tz="UTC")
+    df_gold = pd.DataFrame({
+        "ts": t0,
+        "open": [100.0, 99.0, 93.5],
+        "high": [100.5, 99.5, 94.0],
+        "low": [99.5, 93.5, 90.5],   # Bar 1: 93.5 (1.5R=94 geçti ama 2.25R=91 henüz yok!) | Bar 2: 90.5 (2.25R=91 doldu!)
+        "close": [100.0, 93.8, 91.0],
+        "volume": [100.0, 100.0, 100.0],
+    })
+    frames_0 = {"XAUT/USDT:USDT": df_gold.iloc[:1], "PAXG/USDT:USDT": df_gold.iloc[:1]}
+    metas = {"XAUT/USDT:USDT": META, "PAXG/USDT:USDT": META}
+    rep0 = led.process_cycle(cfg, [sig_xaut, sig_paxg], frames_0, metas, {})
+    assert [p.symbol for p in rep0.opened] == ["XAUT/USDT:USDT"]
+    assert "PAPER_SKIP_DUP_ASSET" in (tmp_path / "sm.jsonl").read_text(encoding="utf-8")
+
+    # Bar 1 (low=93.5): eski 1.5R (94.0) geçildiği halde pozisyon açık kalmalı (çünkü hedef 2.25R = 91.0)!
+    rep1 = led.process_cycle(cfg, [], {"XAUT/USDT:USDT": df_gold.iloc[:2]}, metas, {})
+    assert len(rep1.closed) == 0
+    assert len(rep1.open_positions) == 1
+
+    # Bar 2 (low=90.5 <= 91.0): 2.25R hedefte kapanmalı ve net_r > 2.05R olmalı!
+    rep2 = led.process_cycle(cfg, [], {"XAUT/USDT:USDT": df_gold}, metas, {})
+    assert len(rep2.closed) == 1
+    assert rep2.closed[0].reason == "TAKE_PROFIT"
+    assert rep2.closed[0].net_r > 2.05
 
 
 # ── 5) BingxVstDemoAdapter Çoklu Kademeli TP + Kalan Miktar SL Senkronu ──────

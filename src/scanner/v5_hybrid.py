@@ -1,21 +1,22 @@
-"""Janitor v5.0 — 30m Multi-Regime Asymmetric Engine + 3-Tier TP Ladder + 24h Stop Shield.
+"""Janitor v5.1 — 30m Multi-Regime Asymmetric Engine + R-Payoff Ladder + 72h Regime Guard.
 
-6 aylık 2026 modern piyasa (Q3 Boğa/Yatay + Q4 Ayı, seçilmemiş U25 dahil +79.5R @ 2bp, +51.1R @ 6bp)
-ve 3.5 yıllık 120-coin sıfır-hindsight veri üzerinde doğrulanmış 4 tamamlayıcı bacak:
+Canlı 54-işlem otopsisi, 6 aylık 2026 modern piyasa (50 coin, Q3 + Q4 2026) ve 3.5 yıllık 120-coin
+sıfır-hindsight (UNSEL80 & PIT_LIQ, 2bp & 6bp 3× kayma) üzerinde doğrulanmış 5 tamamlayıcı bacak:
 
   1. V5_S4_FLUSH_4H_LONG : 4H Sistemik Panik Çöküşü Rebound (48s piyasa geneli >=%25 çöküş,
-                           3 kademeli TP: 1.5R %50+BE / 3.0R %25 / 4.5R %25, 48s süre sınırı)
-  2. V5_SWP_30M_SHORT    : 30m 20-bar Üst Likidite Süpürme Reddi (BTC 4H == BEAR, 24s tepe stop kalkanı,
-                           3 kademeli TP: 1.5R %50+BE / 3.0R %25 / 4.5R %25, 48s süre sınırı)
-  3. V5_DON40_30M_LONG   : 30m 40-bar Momentum Kırılımı (DUAL 4H == BULL + Coin 4H ADX>=24 + NC<=1.25 ATR
-                           + 24s dip stop kalkanı, 3.5×30m ATR Chandelier Trail + 18s ölü-işlem kesici)
-  4. V5_PB_4H_SHORT      : 4H EMA20 Ayı Pullback Reddi (DUAL 4H == BEAR + Coin 4H ADX>=22,
-                           3.0×4H ATR Chandelier Trail)
+                           3 kademeli TP: 1.5R %50+BE / 3.0R %25 / 4.5R %25; <$4 için 2.25R)
+  2. V5_TEPKI_30M_LONG   : 30m Sistemik Tepki LONG (Piyasa 72s medyan <= -%5 VE Coin 72s <= -%15
+                           + 20-bar dip likidite süpürmesi & yeşil dönüş, sl <= %5.0, LADDER_3TP)
+  3. V5_SWP_30M_SHORT    : 30m 20-bar Üst Likidite Süpürme Reddi (BTC 4H == BEAR + Piyasa 72s > -%3
+                           + Coin 72s > -%12 dip shortlama engeli + 24s tepe kalkanı, sl <= %4.8, LADDER_3TP)
+  4. V5_DON40_30M_LONG   : 30m 40-bar Momentum Kırılımı (DUAL 4H == BULL + Coin 4H ADX>=24 + Coin 72s < +%35
+                           + temiz 2.5×ATR SL <= %4.8, LADDER_3TP, 36s sınır — Chandelier boğulması giderildi)
+  5. V5_PB_4H_SHORT      : 4H EMA20 Ayı Pullback Reddi (DUAL 4H == BEAR + Coin 4H ADX>=22, sl <= %4.8, LADDER_3TP)
 
 Avantajlar:
-- 90 gün gecikme tuzağı YOK: BTC 4H rejimi döndüğü anda SHORT <-> LONG bacakları sıfır gecikmeyle değişir.
-- $10 küçük kasa uyumlu: 30m dar stoplar (~%2.0-%3.0) + korumalı min_cost tamamlama ile PAPER_SKIP_MIN biter.
-- Tek 30m OHLCV çağrısından tam kapanmış 4H mumlarını nedensel üretir (ekstra API yükü yok).
+- Eşit dolar riski ($10 kasada ~0.09-0.12$): sl <= %4.8 tavanı + --max-floor-risk 1.35 ile geniş stop bozulması biter.
+- Küçük kasa R beklentisi: <$4 bölünemeyen pozisyonlar 1.5R yerine 2.25R orta hedefi vurur.
+- Çift varlık koruması: XAUT ve PAXG (GOLD_XAU) veya 1000PEPE/PEPE aynı anda iki kez açılmaz.
 """
 from __future__ import annotations
 
@@ -42,10 +43,44 @@ from src.scanner.s1_donchian import (
 
 V5_SIGNAL_KINDS = (
     "V5_S4_FLUSH_4H_LONG",
+    "V5_TEPKI_30M_LONG",
     "V5_SWP_30M_SHORT",
     "V5_DON40_30M_LONG",
     "V5_PB_4H_SHORT",
 )
+
+
+def canonical_underlying(symbol: str) -> str:
+    """Aynı dayanak varlığın çift sarmalayıcılarını (XAUT/PAXG -> GOLD_XAU, 1000PEPE -> PEPE) tekilleştirir."""
+    base = symbol.split("/", 1)[0].upper().strip()
+    if base.endswith("USDT"):
+        base = base[:-4]
+    if base in ("XAUT", "PAXG", "GOLD", "XAU"):
+        return "GOLD_XAU"
+    for prefix in ("1000000", "10000", "1000"):
+        if base.startswith(prefix) and len(base) > len(prefix):
+            return base[len(prefix):]
+    return base
+
+
+def compute_market_72h_median(
+    frames: dict[str, pd.DataFrame],
+    tf: str = "30min",
+    min_symbols: int = 15,
+) -> tuple[float, int]:
+    """Taranan evrendeki coinlerin nedensel son 72 saatlik medyan getirisini hesaplar (sıfır look-ahead)."""
+    bars_72h = 144 if tf in ("30m", "30min") else 72
+    rets: list[float] = []
+    for df in frames.values():
+        if df is None or len(df) <= bars_72h:
+            continue
+        c = df["close"].to_numpy(dtype=float)
+        c_now, c_prev = float(c[-1]), float(c[-1 - bars_72h])
+        if c_prev > 0 and (not math.isnan(c_now)) and (not math.isnan(c_prev)):
+            rets.append(c_now / c_prev - 1.0)
+    if len(rets) < min_symbols:
+        return 0.0, len(rets)
+    return float(np.median(np.array(rets, dtype=float))), len(rets)
 
 
 def resample_complete_4h_from_tf(df: pd.DataFrame, tf: str = "30min") -> pd.DataFrame:
@@ -180,9 +215,10 @@ def evaluate_v5_symbol(
     cfg: ScannerConfig,
     *,
     market_flush_breadth: float = 0.0,
+    market_72h_median: float = 0.0,
     funding_rates: list[float] | None = None,
 ) -> tuple[list[SignalCard], SignalCard | None]:
-    """Janitor v5.0 30m (+ tam 4H sınırlarında 4H bacakları) sinyal değerlendiricisi."""
+    """Janitor v5.1 30m (+ tam 4H sınırlarında 4H bacakları) R-optimize sinyal değerlendiricisi."""
     if df_tf is None or len(df_tf) < 90:
         return [], None
 
@@ -190,6 +226,7 @@ def evaluate_v5_symbol(
     tf_pd = "30min" if tf_str in ("30m", "30min") else "1h"
     tf_td = pd.Timedelta(tf_pd)
     bars_24h = 48 if tf_pd == "30min" else 24
+    bars_72h = 144 if tf_pd == "30min" else 72
     don_len_fast = 40 if tf_pd == "30min" else 60
 
     o = df_tf["open"].to_numpy(dtype=float)
@@ -289,19 +326,19 @@ def evaluate_v5_symbol(
             ):
                 raw_sl = max(float(h4[-1]), float(h4[-2])) + 0.5 * last_a4
                 rd = raw_sl - last_c4
-                if (1.2 * last_a4 <= rd <= 4.5 * last_a4) and (rd / last_c4) >= 0.01:
+                if (1.2 * last_a4 <= rd <= 4.5 * last_a4) and (0.01 <= (rd / last_c4) <= 0.048):
                     reg_lbl = f"Çift 4H EMA{cfg.regime_len}: BEAR · 4H ADX={own_adx4:.1f}"
                     why = (
-                        f"v5.0 4H EMA20 Ayı Pullback Reddi SHORT (EMA20={float(e4_20[-1]):.6g}) · {reg_lbl}. "
-                        f"3.0×4H ATR Chandelier Trail."
+                        f"v5.1 4H EMA20 Ayı Pullback Reddi SHORT (EMA20={float(e4_20[-1]):.6g}) · {reg_lbl}. "
+                        f"Kademeli TP (1.5R %50+BE / 3R %25 / 4.5R %25; <$4 için 2.25R)."
                     )
                     signals.append(_make_v5_card(
                         symbol=symbol, side="SHORT", kind="V5_PB_4H_SHORT",
                         bar_close_ts=bar_close_iso, raw_entry=last_c4, raw_sl=raw_sl,
                         breakout_level=float(e4_20[-1]), atr_val=last_a4, vol_ratio=vr4,
                         funding_rate=last_fund, regime_label=reg_lbl,
-                        meta=meta, cfg=cfg, why_tr=why, exit_mode="TRAIL_4H",
-                        trail_mult_override=3.0, max_hold_hours=0,
+                        meta=meta, cfg=cfg, why_tr=why, exit_mode="LADDER_3TP",
+                        max_hold_hours=48,
                     ))
 
     # ── 2) HIZLI 30M BACAKLARI (Her 30 dakikada taranır!) ────────────────────
@@ -316,21 +353,51 @@ def evaluate_v5_symbol(
     vr = float(v[-1] / v_sma[-1]) if (not math.isnan(v_sma[-1]) and v_sma[-1] > 0) else 1.0
     hi_24h = float(np.max(h[-1 - bars_24h : -1])) if len(h) > bars_24h + 1 else float("nan")
     lo_24h = float(np.min(l[-1 - bars_24h : -1])) if len(l) > bars_24h + 1 else float("nan")
+    coin_72h_ret: float | None = None
+    if len(c) > bars_72h and float(c[-1 - bars_72h]) > 0:
+        coin_72h_ret = last_c / float(c[-1 - bars_72h]) - 1.0
     tf_lbl = "30M" if tf_pd == "30min" else "1H"
 
-    # C) V5_SWP_30M_SHORT — BTC 4H BEAR iken 20-bar Üst Likidite Süpürme Reddi + 24s Kalkan + 3 Kademeli TP!
-    if not signals and btc_state == "BEAR" and vol_exp:
+    # C0) V5_TEPKI_30M_LONG — Piyasa geneli düşüşteyken (72s medyan <= -%5) coin >=%15 düşmüş + 20-bar dip sweep yeşil dönüş!
+    if (
+        not signals
+        and vol_exp
+        and market_72h_median <= -0.05
+        and coin_72h_ret is not None
+        and coin_72h_ret <= -0.15
+    ):
+        lo20 = float(np.min(l[-21:-1]))
+        if float(l[-1]) < lo20 and last_c > lo20 and last_c > float(o[-1]):
+            raw_sl = float(l[-1]) - 0.40 * last_a
+            rd = last_c - raw_sl
+            if (1.2 * last_a <= rd <= 5.0 * last_a) and (0.012 <= (rd / last_c) <= 0.050):
+                why = (
+                    f"v5.1 {tf_lbl} Sistemik Tepki LONG (Piyasa 72s medyan {market_72h_median*100:+.1f}% · "
+                    f"Coin 72s {coin_72h_ret*100:+.1f}% + 20-bar dip {lo20:.6g} likidite süpürme & yeşil kapanış) · "
+                    f"Hacim {vr:.2f}×. Kademeli TP (1.5R %50+BE / 3R / 4.5R; <$4 için 2.25R)."
+                )
+                signals.append(_make_v5_card(
+                    symbol=symbol, side="LONG", kind="V5_TEPKI_30M_LONG",
+                    bar_close_ts=bar_close_iso, raw_entry=last_c, raw_sl=raw_sl,
+                    breakout_level=lo20, atr_val=last_a, vol_ratio=vr,
+                    funding_rate=last_fund, regime_label=f"Sistemik Tepki (Piyasa 72s {market_72h_median*100:+.1f}%)",
+                    meta=meta, cfg=cfg, why_tr=why, exit_mode="LADDER_3TP", max_hold_hours=48,
+                ))
+
+    # C) V5_SWP_30M_SHORT — BTC 4H BEAR + piyasa aşırı satımda değil (72s > -%3) + coin çökmemiş (72s > -%12) + sl<=%4.8!
+    not_oversold_short = (market_72h_median > -0.03) and (coin_72h_ret is None or coin_72h_ret > -0.12)
+    if not signals and btc_state == "BEAR" and vol_exp and not_oversold_short:
         hi20 = float(np.max(h[-21:-1]))
         if float(h[-1]) > hi20 and last_c < hi20 and last_c < float(o[-1]):
             base_sl = float(h[-1]) + 0.35 * last_a
             shield_sl, shielded = apply_24h_stop_shield("SHORT", base_sl, last_a, hi_24h, lo_24h)
             rd = shield_sl - last_c
-            if (1.5 * last_a <= rd <= 5.5 * last_a) and (0.01 <= (rd / last_c) <= 0.08):
+            if (1.5 * last_a <= rd <= 5.0 * last_a) and (0.01 <= (rd / last_c) <= 0.048):
                 sh_txt = f" · 24s Tepe Kalkanı ({hi_24h:.6g} arkası)" if shielded else ""
                 why = (
-                    f"v5.0 {tf_lbl} Üst Likidite Süpürme Reddi SHORT (20-bar tepe {hi20:.6g} üstü fitil + kırmızı dönüş){sh_txt} · "
-                    f"BTC 4H EMA{cfg.regime_len}: BEAR · Hacim {vr:.2f}×. "
-                    f"TP1 1.5R (%50+BE) · TP2 3.0R (%25) · TP3 4.5R (%25)."
+                    f"v5.1 {tf_lbl} Üst Likidite Süpürme Reddi SHORT (20-bar tepe {hi20:.6g} üstü fitil + kırmızı dönüş){sh_txt} · "
+                    f"BTC 4H EMA{cfg.regime_len}: BEAR · Piyasa 72s {market_72h_median*100:+.1f}% · Hacim {vr:.2f}×. "
+                    f"TP1 1.5R (%50+BE) · TP2 3.0R (%25) · TP3 4.5R (%25) (<$4 için 2.25R)."
                 )
                 signals.append(_make_v5_card(
                     symbol=symbol, side="SHORT", kind="V5_SWP_30M_SHORT",
@@ -340,7 +407,8 @@ def evaluate_v5_symbol(
                     meta=meta, cfg=cfg, why_tr=why, exit_mode="LADDER_3TP", max_hold_hours=48,
                 ))
 
-    # D) V5_DON40_30M_LONG — DUAL 4H BULL + 4H ADX>=24 iken 40-bar Momentum Kırılımı LONG!
+    # D) V5_DON40_30M_LONG — DUAL 4H BULL + 4H ADX>=24, TEMİZ 2.5×ATR SL (24s dip şişirmesi yok, sl<=%4.8) + Kademeli TP!
+    not_overbought_long = (coin_72h_ret is None) or (coin_72h_ret < 0.35)
     if (
         not signals
         and btc_state == "BULL"
@@ -349,28 +417,28 @@ def evaluate_v5_symbol(
         and own_adx4 >= 24.0
         and vol_exp
         and vr >= 1.2
+        and not_overbought_long
         and len(h) > don_len_fast + 2
     ):
         hi_don = float(np.max(h[-1 - don_len_fast : -1]))
         ext_atr = abs(last_c - hi_don) / last_a
         if last_c > hi_don and ext_atr <= 1.25:
-            base_sl = last_c - 2.5 * last_a
-            shield_sl, shielded = apply_24h_stop_shield("LONG", base_sl, last_a, hi_24h, lo_24h)
-            rd = last_c - shield_sl
-            if rd > 0 and (0.01 <= (rd / last_c) <= 0.09):
-                sh_txt = " · 24s Dip Kalkanı" if shielded else ""
+            clean_sl = last_c - 2.5 * last_a
+            rd = last_c - clean_sl
+            if rd > 0 and (0.01 <= (rd / last_c) <= 0.048):
                 reg_lbl = f"Çift 4H EMA{cfg.regime_len}: BULL · 4H ADX={own_adx4:.1f}"
                 why = (
-                    f"v5.0 {tf_lbl} Donchian{don_len_fast} Momentum Kırılımı LONG ({hi_don:.6g} üstü kapanış){sh_txt} · "
-                    f"{reg_lbl} · Hacim {vr:.2f}×. 3.5×ATR Chandelier Trail + 18s ölü-işlem kesici."
+                    f"v5.1 {tf_lbl} Donchian{don_len_fast} Momentum Kırılımı LONG ({hi_don:.6g} üstü kapanış) · "
+                    f"{reg_lbl} · Hacim {vr:.2f}× · Temiz 2.5×ATR SL (<=%4.8). "
+                    f"Kademeli TP (1.5R %50+BE / 3R %25 / 4.5R %25; <$4 için 2.25R)."
                 )
                 signals.append(_make_v5_card(
                     symbol=symbol, side="LONG", kind="V5_DON40_30M_LONG",
-                    bar_close_ts=bar_close_iso, raw_entry=last_c, raw_sl=shield_sl,
+                    bar_close_ts=bar_close_iso, raw_entry=last_c, raw_sl=clean_sl,
                     breakout_level=hi_don, atr_val=last_a, vol_ratio=vr,
                     funding_rate=last_fund, regime_label=reg_lbl,
-                    meta=meta, cfg=cfg, why_tr=why, exit_mode="TRAIL_1H",
-                    trail_mult_override=3.5, max_hold_hours=18,
+                    meta=meta, cfg=cfg, why_tr=why, exit_mode="LADDER_3TP",
+                    max_hold_hours=36,
                 ))
 
     # Pusuda bekleyenler (Watchlist)

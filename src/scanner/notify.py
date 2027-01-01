@@ -46,10 +46,11 @@ def format_paper_entry_card(pos, card: SignalCard | None, btc_regime: str, timef
         "V4_DON20_4H_LONG": "v4.0 4H Donchian20 Momentum LONG (4H Trail)",
         "V4_PB_4H_SHORT": "v4.0 4H EMA20 Ayı Pullback Reddi (4H Trail)",
         "V4_S4_FLUSH_4H_LONG": "v4.0 S4 Sistemik Panik Çöküşü LONG (Sabit 2R TP)",
-        "V5_SWP_30M_SHORT": "v5.0 30M Üst Likidite Süpürme Reddi + 24s Kalkan (3 Kademeli TP)",
-        "V5_DON40_30M_LONG": "v5.0 30M Donchian40 Momentum LONG + 24s Kalkan (Trail)",
-        "V5_PB_4H_SHORT": "v5.0 4H EMA20 Ayı Pullback Reddi (4H Trail)",
-        "V5_S4_FLUSH_4H_LONG": "v5.0 S4 Sistemik Panik Çöküşü LONG (3 Kademeli TP)",
+        "V5_SWP_30M_SHORT": "v5.1 30M Üst Likidite Süpürme Reddi + 24s Kalkan (Kademeli/2.25R TP)",
+        "V5_DON40_30M_LONG": "v5.1 30M Donchian40 Momentum LONG (Temiz SL + Kademeli/2.25R TP)",
+        "V5_TEPKI_30M_LONG": "v5.1 30M Sistemik Tepki LONG (-%15 + Dip Sweep Yeşil Dönüş)",
+        "V5_PB_4H_SHORT": "v5.1 4H EMA20 Ayı Pullback Reddi (Kademeli/2.25R TP)",
+        "V5_S4_FLUSH_4H_LONG": "v5.1 S4 Sistemik Panik Çöküşü LONG (Kademeli TP)",
     }
     setup_lbl = setup_map.get(pos.kind, pos.kind.replace("_", " "))
     stop_pct = abs(pos.entry_price - pos.initial_sl) / pos.entry_price * 100.0 if pos.entry_price > 0 else 0.0

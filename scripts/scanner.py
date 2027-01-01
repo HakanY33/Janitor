@@ -57,7 +57,7 @@ from src.scanner.s1_donchian import (
     evaluate_symbol,
 )
 from src.scanner.v4_asymmetric import compute_market_flush_breadth, evaluate_v4_symbol
-from src.scanner.v5_hybrid import compute_v5_flush_breadth, evaluate_v5_symbol
+from src.scanner.v5_hybrid import compute_market_72h_median, compute_v5_flush_breadth, evaluate_v5_symbol
 from src.scanner.vst_adapter import BingxVstDemoAdapter
 
 SCANNER_DIR = Path("logs/scanner")
@@ -295,7 +295,12 @@ def run_scan(
         scanned_frames = {s: frames[s] for s in symbols if s in frames}
         tf_pd = "30min" if fetch_tf == "30m" else "1h"
         flush_breadth, valid_br = compute_v5_flush_breadth(scanned_frames, tf=tf_pd)
-        print(f"[PANİK]  48s Sistemik Çöküş Breadth: %{flush_breadth*100:.1f} ({valid_br} geçerli coin; S4 eşiği >=%25)", flush=True)
+        mkt_72h_med, valid_72 = compute_market_72h_median(scanned_frames, tf=tf_pd)
+        print(
+            f"[PİYASA] 72s Medyan: {mkt_72h_med*100:+.2f}% ({valid_72} coin) | "
+            f"48s Sistemik Çöküş Breadth: %{flush_breadth*100:.1f} ({valid_br} coin; S4>=%25, Tepki<=-%5)",
+            flush=True,
+        )
 
         for sym in symbols:
             df = frames.get(sym)
@@ -305,13 +310,15 @@ def run_scan(
             fund = [batch_funding[sym]] if sym in batch_funding else None
             sigs, near = evaluate_v5_symbol(
                 sym, df, btc_4h, meta, cfg,
-                market_flush_breadth=flush_breadth, funding_rates=fund,
+                market_flush_breadth=flush_breadth,
+                market_72h_median=mkt_72h_med,
+                funding_rates=fund,
             )
             signals.extend(sigs)
             if near is not None:
                 watchlist.append(near)
 
-        signals.sort(key=lambda s: (0 if s.kind == "V5_S4_FLUSH_4H_LONG" else 1, -s.vol_ratio))
+        signals.sort(key=lambda s: (0 if s.kind in ("V5_S4_FLUSH_4H_LONG", "V5_TEPKI_30M_LONG") else 1, -s.vol_ratio))
     elif cfg.engine_mode == "v4_asym":
         # v4.0 Asimetrik: Önce tüm 1H mumları çek -> nedensel S4 piyasa panik yaygınlığını (breadth) hesapla -> değerlendir
         for idx, sym in enumerate(all_needed, 1):
@@ -522,10 +529,15 @@ def run_scan(
                                 print(f"  [VST~] DEMO SL SENKRONİZE EDİLDİ: {p.symbol} {p.side} -> {sl_px}", flush=True)
                             if p.take_profit is not None and p.take_profit > 0:
                                 if getattr(p, "exit_mode", "") == "LADDER_3TP":
+                                    fb_mid = (
+                                        (p.take_profit + p.tp2) / 2.0
+                                        if (p.tp2 is not None and p.tp2 > 0 and p.notional < 4.0)
+                                        else p.take_profit
+                                    )
                                     next_tp = (
                                         (p.tp3 or p.take_profit)
                                         if getattr(p, "tp2_hit", 0)
-                                        else ((p.tp2 or p.take_profit) if getattr(p, "tp1_hit", 0) else p.take_profit)
+                                        else ((p.tp2 or p.take_profit) if getattr(p, "tp1_hit", 0) else fb_mid)
                                     )
                                     tp_chg, tp_px = vst_adapter.ensure_ladder_tp_present(
                                         p.symbol, p.side, vqty, next_tp, metas[p.symbol].tick,
@@ -660,7 +672,7 @@ def main() -> int:
     ap.add_argument("--watch", action="store_true", help="Her 4H UTC kapanışında sürekli tara")
     ap.add_argument("--tf", choices=("30m", "1h", "4h"), default="30m", help="Tarama mum dilimi: 30m, 1h veya 4h (varsayılan: 30m)")
     ap.add_argument("--engine", choices=("v5_hybrid", "v4_asym", "v3_donchian"), default="v5_hybrid", help="Strateji motoru (varsayılan: v5_hybrid)")
-    ap.add_argument("--max-floor-risk", type=Decimal, default=Decimal("2.5"), help="Küçük kasa ($10) min_cost tamamlama üst risk % (0=kapalı, varsayılan: 2.5)")
+    ap.add_argument("--max-floor-risk", type=Decimal, default=Decimal("1.35"), help="Küçük kasa ($10) min_cost tamamlama üst risk % (0=kapalı, varsayılan: 1.35)")
     ap.add_argument("--daily-loss-cap", type=float, default=10.0, help="Günlük zarar kilidi % (0=kapalı, varsayılan: 10.0)")
     ap.add_argument("--one-per-coin-day", action="store_true", help="Coin başına günde maks 1 işlem kısıtını aç (varsayılan: kapalı, kapanınca yeniden girer)")
     ap.add_argument("--don-len", type=int, default=None, help="Donchian periyodu (varsayılan: 1h için 60, 4h için 40)")
