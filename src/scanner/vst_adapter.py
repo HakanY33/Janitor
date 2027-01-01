@@ -247,7 +247,14 @@ class BingxVstDemoAdapter:
         tp_id: str | None = None
         tp_f: float | None = None
         if card.exit_mode == "LADDER_3TP" and card.take_profit is not None and card.take_profit > 0:
-            tiers = plan_ladder_tiers(qty_f, fill_px, card.take_profit, card.tp2, card.tp3, meta)
+            mid_fb = None
+            if card.tp2 is not None and card.tp2 > 0:
+                raw_mid = (card.take_profit + card.tp2) / 2.0
+                mid_fb = float(round_tick(Decimal(str(raw_mid)), meta.tick))
+            tiers = plan_ladder_tiers(
+                qty_f, fill_px, card.take_profit, card.tp2, card.tp3, meta,
+                single_fallback_tp=mid_fb,
+            )
             for idx_t, (t_qty, t_px, t_lbl) in enumerate(tiers, 1):
                 t_px_r = float(round_tick(Decimal(str(t_px)), meta.tick))
                 cid_tp = make_client_order_id(card.symbol, card.side, card.bar_close_ts, f"t{idx_t}")
